@@ -130,14 +130,14 @@ static int peace_atomic_number_by_name(const std::string &elemname)
 }
 
 PairPEACE::PairPEACE(LAMMPS *lmp) :
-    Pair(lmp), mu_group(nullptr), ngroups(0), group_first(nullptr), lmax(0), nrad_A(0), ldep(false), nrad(0),
-    ndensity(0), cutoff(0.0), fs_params(nullptr), E0(nullptr), dEdB(nullptr), max_npolys(0), scale(nullptr),
-    chunksize(65536), print_kernel_timing(0), dEdmu_flag(0), nmax_dEdmu(0), dEdmu(nullptr),
-    rho_mu(nullptr), subtract_zbl(false), zbl_splines(nullptr), a_first(nullptr),
+    Pair(lmp), lmax(0), nrad_A(0), ldep(false), nrad(0),
+    ndensity(0), cutoff(0.0), fs_params(nullptr), E0(nullptr), dEdB(nullptr), scale(nullptr),
+    chunksize(65536), print_kernel_timing(0), dEdtype_flag(0), dEdtype(nullptr),
+    rho_mu(nullptr), B_flag(0), Batom(nullptr), subtract_zbl(false), zbl_splines(nullptr), a_first(nullptr),
     a_ipoly(nullptr), al_first(nullptr), W(nullptr), nbins(0), rln_dr_inv(0.0), rln_splines(nullptr), z_ln(nullptr),
     nearest(nullptr), neigh_mu(nullptr), rnorms(nullptr), rhats(nullptr), Ai(nullptr), neigh_scratch(nullptr),
     Rij_cache(nullptr), A(nullptr), dEdA(nullptr), a(nullptr), dBda(nullptr), rho(nullptr), dEdrho(nullptr),
-    ilist_sorted(nullptr), element_batches(nullptr), element_natoms(nullptr), maxneigh(0), alloc_inum(0), npolys(0),
+    maxneigh(0), npolys(0),
     poly_order(nullptr), poly_term_first(nullptr), poly_a_first(nullptr), poly_ls(nullptr), poly_ms(nullptr),
     poly_cgs(nullptr), coeffs(nullptr)
 {
@@ -154,7 +154,8 @@ PairPEACE::~PairPEACE()
   if (copymode) return;
 
   destroy_arrays();
-  memory->destroy(dEdmu);
+  memory->destroy(dEdtype);
+  memory->destroy(Batom);
 
   if (allocated) {
     memory->destroy(setflag);
@@ -184,13 +185,8 @@ void PairPEACE::destroy_arrays()
   memory->destroy(a);
   memory->destroy(rho);
   memory->destroy(rho_mu);
-  memory->destroy(ilist_sorted);
-  memory->destroy(element_batches);
-  memory->destroy(element_natoms);
   memory->destroy(poly_order);
   memory->destroy(poly_term_first);
-  memory->destroy(mu_group);
-  memory->destroy(group_first);
   memory->destroy(poly_ms);
   memory->destroy(poly_cgs);
   memory->destroy(coeffs);
@@ -315,6 +311,11 @@ template <int LMAX> void PairPEACE::ComputeAi(const int ii, const int jcount)
       A[(lm * nrad_A + n) * SIMD + ii] = Ai[lm * nrad_A_pad + n];
 }
 
+template void PairPEACE::ComputeAi<2>(int, int);
+template void PairPEACE::ComputeAi<3>(int, int);
+template void PairPEACE::ComputeAi<4>(int, int);
+template void PairPEACE::ComputeAi<5>(int, int);
+
 template <int LMAX>
 void PairPEACE::ComputeForce(const int ii, const int i, const int jcount, const int mu, double evdwl)
 {
@@ -407,8 +408,9 @@ void PairPEACE::ComputeForce(const int ii, const int i, const int jcount, const 
   if (eflag_atom) eatom[i] += evdwl;
 }
 
-// <--------- Species ---------->
-template <int LMAX> void PairPEACE::ComputeSpecies(const int ii, const int i, const int jcount)
+// <--------- Type Derivatives ---------->
+// this is second, neighbor term in \delta_i U_j, a first order approximation using \Delta_i U_j
+template <int LMAX> void PairPEACE::ComputeTypeDerivative(const int ii, const int i, const int jcount)
 {
   const int ntypes = atom->ntypes;
   const int *inearest = nearest[ii];
@@ -456,12 +458,12 @@ template <int LMAX> void PairPEACE::ComputeSpecies(const int ii, const int i, co
 
     for (int itype = 1; itype <= ntypes; itype++) {
       const double *z = z_ln[map[itype]];
-      double dEdmuj[NEIGH_SIMD] = {};
+      double dEdtypej[NEIGH_SIMD] = {};
       for (int ln = 0; ln < nrad; ln++)
         for (int jj = 0; jj < NEIGH_SIMD; jj++)
-          dEdmuj[jj] += R[ln * NEIGH_SIMD + jj] * z[ln] * dEdRZ[ln * NEIGH_SIMD + jj];
+          dEdtypej[jj] += R[ln * NEIGH_SIMD + jj] * z[ln] * dEdRZ[ln * NEIGH_SIMD + jj];
       for (int jj = 0; jj < NEIGH_SIMD && jj0 + jj < jcount; jj++)
-        dEdmu[inearest[jj0 + jj]][itype - 1] += dEdmuj[jj];
+        dEdtype[inearest[jj0 + jj]][itype - 1] += dEdtypej[jj];
     }
 
     if (subtract_zbl)
@@ -473,107 +475,8 @@ template <int LMAX> void PairPEACE::ComputeSpecies(const int ii, const int i, co
           zbl_pair(&zbl_splines[0][0][0], nelements, map[itype], neigh_mui[jj0 + jj], nbins, rinorms[jj0 + jj], dr_inv, ezbl);
           ezbl_sum += jj0 + jj < jcount ? ezbl : 0.0;
         }
-        dEdmu[i][itype - 1] += 2.0 * ezbl_sum;
+        dEdtype[i][itype - 1] += 2.0 * ezbl_sum;
       }
-  }
-}
-
-// <--------- Species ---------->
-void PairPEACE::ComputeEnergy(const int mu, double *e)
-{
-  const int igroup = mu_group[mu];
-  memset(rho, 0, ndensity * SIMD * sizeof(double));
-  for (int ipoly = group_first[igroup]; ipoly < group_first[igroup + 1]; ipoly++) {
-    const int order = poly_order[ipoly];
-    const int term_first = poly_term_first[ipoly];
-    const int nterms = poly_term_first[ipoly + 1] - term_first;
-    const double *cgs = &poly_cgs[term_first];
-    const int *ms = poly_ms[term_first];
-    double B[SIMD];
-    switch (order) {
-      case 1: evaluate_polynomial_1(a, SIMD, cgs, ms, B); break;
-      case 2: evaluate_polynomial_2(a, SIMD, cgs, ms, nterms, B); break;
-      case 3: evaluate_polynomial_3(a, SIMD, poly_a_first[ipoly], poly_ls[ipoly], cgs, ms, nterms, B); break;
-      case 4: evaluate_polynomial_4(a, SIMD, poly_a_first[ipoly], poly_ls[ipoly], cgs, ms, nterms, B); break;
-    }
-    const double *icoeffs = coeffs[mu][ipoly - group_first[igroup]];
-#pragma clang loop vectorize(disable)
-    for (int p = 0; p < ndensity; p++) {
-      const double coeff = icoeffs[p];
-      for (int ii = 0; ii < SIMD; ii++)
-        rho[p * SIMD + ii] += B[ii] * coeff;
-    }
-  }
-  for (int ii = 0; ii < SIMD; ii++)
-    e[ii] = E0[mu];
-  fs_embedding(&fs_params[0][0], ndensity, rho, SIMD, e);
-}
-
-template <int LMAX> void PairPEACE::ComputeExactBatch(const int *batch, const int nb, const int mu, int **trials, double *e)
-{
-  const int *type = atom->type;
-  int jcount[SIMD];
-  for (int lane = 0; lane < SIMD; lane++) {
-    jcount[lane] = 0;
-    if (lane < nb) {
-      const int *trial = trials[batch[lane]];
-      jcount[lane] = ComputeNeigh(lane, trial[0]);
-      for (int kk = 0; kk < jcount[lane]; kk++)
-        if (nearest[lane][kk] == trial[1]) {
-          neigh_mu[lane][kk] = map[trial[2]];
-        }
-    }
-    ComputeAi<LMAX>(lane, jcount[lane]);
-  }
-  ComputeForwardMix();
-  double elane[SIMD];
-  ComputeEnergy(mu, elane);
-
-  for (int lane = 0; lane < nb; lane++) {
-    const int *trial = trials[batch[lane]];
-    const int itype = trial[1] == trial[0] ? trial[2] : type[trial[0]];
-    double ei = scale[itype][itype] * elane[lane];
-    if (subtract_zbl)
-      for (int kk = 0; kk < jcount[lane]; kk++) {
-        double ezbl;
-        zbl_pair(&zbl_splines[0][0][0], nelements, mu, neigh_mu[lane][kk], nbins, rnorms[lane][kk], rln_dr_inv, ezbl);
-        ei += ezbl;
-      }
-    e[batch[lane]] = ei;
-  }
-}
-
-static void peace_exact_energy(Pair *pair, int **trials, int ntrials, double *e)
-{
-  static_cast<PairPEACE *>(pair)->ComputeExactEnergy(trials, ntrials, e);
-}
-
-void PairPEACE::ComputeExactEnergy(int **trials, const int ntrials, double *e)
-{
-  const int *type = atom->type;
-  int max_jnum = 0;
-  for (int ii = 0; ii < list->inum; ii++)
-    max_jnum = MAX(max_jnum, list->numneigh[list->ilist[ii]]);
-  resize_work_arrays(max_jnum, list->inum);
-
-  for (int mu = 0; mu < nelements; mu++) {
-    int batch[SIMD];
-    int nb = 0;
-    for (int i = 0; i < ntrials; i++) {
-      const int *trial = trials[i];
-      if (map[trial[1] == trial[0] ? trial[2] : type[trial[0]]] == mu) {
-        batch[nb++] = i;
-      }
-      if (nb == SIMD || (nb && i == ntrials - 1)) {
-        switch (lmax) {
-          case 2: ComputeExactBatch<2>(batch, nb, mu, trials, e); break;
-          case 3: ComputeExactBatch<3>(batch, nb, mu, trials, e); break;
-          case 4: ComputeExactBatch<4>(batch, nb, mu, trials, e); break;
-          case 5: ComputeExactBatch<5>(batch, nb, mu, trials, e); break;
-        }
-        nb = 0;
-      }
-    }
   }
 }
 
@@ -589,7 +492,7 @@ void PairPEACE::ComputeForwardMix()
   }
 }
 
-template <int NRAD> void PairPEACE::ComputeBackwardMix(const int igroup)
+template <int NRAD> void PairPEACE::ComputeBackwardMix()
 {
   for (int lm = 0; lm < lm_size(lmax); lm++) {
     const int l = (int) sqrt((double) lm);
@@ -600,7 +503,7 @@ template <int NRAD> void PairPEACE::ComputeBackwardMix(const int igroup)
     for (int n0 = 0; n0 < nrad_A; n0 += NRAD) {
       double dEdA_tile[NRAD * SIMD] = {};
       backward_mix<NRAD>(dEdA_tile, &dBda[(a_first[ia_lo] + m) * SIMD], (2 * l + 1) * SIMD,
-                         dEdB, SIMD, &a_ipoly[igroup][ia_lo],
+                         dEdB, SIMD, &a_ipoly[ia_lo],
                          &W[ia_lo][n0], nrad_A, ia_hi - ia_lo);
 #pragma GCC unroll 32
       for (int n = 0; n < NRAD; n++)
@@ -624,38 +527,22 @@ void PairPEACE::compute(int eflag, int vflag)
   for (int ii = 0; ii < inum; ii++)
     max_jnum = MAX(max_jnum, numneigh[ilist[ii]]);
 
-  resize_work_arrays(max_jnum, inum);
-  // <--------- Species ---------->
-  if (dEdmu_flag) {
+  resize_work_arrays(max_jnum);
+  // <--------- Type Derivatives ---------->
+  if (dEdtype_flag) {
     for (int itype = 1; itype <= atom->ntypes; itype++)
-      if (map[itype] < 0 || mu_group[map[itype]] != mu_group[map[1]])
-        error->all(FLERR, "Pair style peace dEdmu requires all atom types mapped to elements with one polynomial basis");
-    if (atom->nmax > nmax_dEdmu) {
-      memory->destroy(dEdmu);
-      nmax_dEdmu = atom->nmax;
-      memory->create(dEdmu, nmax_dEdmu, atom->ntypes, "peace:dEdmu");
-    }
+      if (map[itype] < 0)
+        error->all(FLERR, "Pair style peace dEdtype requires all atom types mapped to elements");
+    memory->grow(dEdtype, atom->nmax, atom->ntypes, "peace:dEdtype");
     const int nall = atom->nlocal + atom->nghost;
-    if (nall > 0) memset(dEdmu[0], 0, (size_t) nall * atom->ntypes * sizeof(double));
+    if (nall > 0) memset(dEdtype[0], 0, (size_t) nall * atom->ntypes * sizeof(double));
   }
-  // group atoms so we can vectorize in weights phase
-  memset(element_natoms, 0, nelements * sizeof(int));
-  int nordered = 0;
-  for (int ii = 0; ii < inum; ii++) {
-    const int mu = map[type[ilist[ii]]];
-    element_batches[mu][element_natoms[mu]++] = ilist[ii];
-    if (element_natoms[mu] == SIMD) {
-      for (int k = 0; k < SIMD; k++)
-        ilist_sorted[nordered++] = element_batches[mu][k];
-      element_natoms[mu] = 0;
-    }
+  if (B_flag) {
+    memory->grow(Batom, atom->nmax, npolys, "peace:Batom");
+    if (atom->nlocal > 0) memset(Batom[0], 0, (size_t) atom->nlocal * npolys * sizeof(double));
   }
-  for (int mu = 0; mu < nelements; mu++)
-    if (element_natoms[mu])
-      for (int k = 0; k < SIMD; k++)
-        ilist_sorted[nordered++] = k < element_natoms[mu] ? element_batches[mu][k] : -1;
-  ilist = ilist_sorted;
 
+  int block[SIMD];
   int jcounti[SIMD];
   double evdwl[SIMD];
   const int passes = (nrad_A + MIX_TILE - 1) / MIX_TILE;
@@ -665,145 +552,156 @@ void PairPEACE::compute(int eflag, int vflag)
   const double t_start = print_kernel_timing ? platform::walltime() : 0.0;
   double t_last = t_start;
 
-  for (int ii0 = 0; ii0 < nordered; ii0 += SIMD) {
-    const int mu = map[type[ilist[ii0]]];
-    const int igroup = mu_group[mu];
+  // group atoms so we can vectorize in weights phase
+  for (int mu = 0; mu < nelements; mu++) {
+    int ii0 = 0;
+    while (ii0 < inum) {
+      int count = 0;
+      for (; ii0 < inum && count < SIMD; ii0++)
+        if (map[type[ilist[ii0]]] == mu) block[count++] = ilist[ii0];
+      if (count == 0) break;
+      for (int ii = count; ii < SIMD; ii++)
+        block[ii] = -1;
 
-    for (int ii = 0; ii < SIMD; ii++) {
-      const int i = ilist[ii0 + ii];
-      // <--------- Neigh Phase ---------->
-      jcounti[ii] = i >= 0 ? ComputeNeigh(ii, i) : 0;
-      stamp(print_kernel_timing, times, 1, t_last);
+      for (int ii = 0; ii < SIMD; ii++) {
+        const int i = block[ii];
+        // <--------- Neigh Phase ---------->
+        jcounti[ii] = i >= 0 ? ComputeNeigh(ii, i) : 0;
+        stamp(print_kernel_timing, times, 1, t_last);
 
-      // <--------- Ai Phase ---------->
-      switch (lmax) {
-        case 2: ComputeAi<2>(ii, jcounti[ii]); break;
-        case 3: ComputeAi<3>(ii, jcounti[ii]); break;
-        case 4: ComputeAi<4>(ii, jcounti[ii]); break;
-        case 5: ComputeAi<5>(ii, jcounti[ii]); break;
-      }
-      stamp(print_kernel_timing, times, 2, t_last);
-    }
-
-    // <--------- Forward Mix Phase ---------->
-    ComputeForwardMix();
-    stamp(print_kernel_timing, times, 3, t_last);
-
-    // <--------- Densities Phase ---------->
-    memset(rho, 0, ndensity * SIMD * sizeof(double));
-    if (dEdmu_flag) memset(rho_mu, 0, atom->ntypes * ndensity * SIMD * sizeof(double));
-    for (int ipoly = group_first[igroup]; ipoly < group_first[igroup + 1]; ipoly++) {
-      const int order = poly_order[ipoly];
-      const int term_first = poly_term_first[ipoly];
-      const int nterms = poly_term_first[ipoly + 1] - term_first;
-      const int *first = poly_a_first[ipoly];
-      const int *ls = poly_ls[ipoly];
-      const double *cgs = &poly_cgs[term_first];
-      const int *ms = poly_ms[term_first];
-      double B[SIMD];
-      switch (order) {
-        case 1: evaluate_polynomial_1(a, SIMD, cgs, ms, B); break;
-        case 2: evaluate_polynomial_2(a, SIMD, cgs, ms, nterms, B); break;
-        case 3: evaluate_polynomial_3(a, SIMD, first, ls, cgs, ms, nterms, B); break;
-        case 4: evaluate_polynomial_4(a, SIMD, first, ls, cgs, ms, nterms, B); break;
+        // <--------- Ai Phase ---------->
+        switch (lmax) {
+          case 2: ComputeAi<2>(ii, jcounti[ii]); break;
+          case 3: ComputeAi<3>(ii, jcounti[ii]); break;
+          case 4: ComputeAi<4>(ii, jcounti[ii]); break;
+          case 5: ComputeAi<5>(ii, jcounti[ii]); break;
+        }
+        stamp(print_kernel_timing, times, 2, t_last);
       }
 
-      const int ipoly_local = ipoly - group_first[igroup];
-      const double *icoeffs = coeffs[mu][ipoly_local];
+      // <--------- Forward Mix Phase ---------->
+      ComputeForwardMix();
+      stamp(print_kernel_timing, times, 3, t_last);
+
+      // <--------- Densities Phase ---------->
+      memset(rho, 0, ndensity * SIMD * sizeof(double));
+      if (dEdtype_flag) memset(rho_mu, 0, atom->ntypes * ndensity * SIMD * sizeof(double));
+      for (int ipoly = 0; ipoly < npolys; ipoly++) {
+        const int order = poly_order[ipoly];
+        const int term_first = poly_term_first[ipoly];
+        const int nterms = poly_term_first[ipoly + 1] - term_first;
+        const int *first = poly_a_first[ipoly];
+        const int *ls = poly_ls[ipoly];
+        const double *cgs = &poly_cgs[term_first];
+        const int *ms = poly_ms[term_first];
+        double B[SIMD];
+        switch (order) {
+          case 1: evaluate_polynomial_1(a, SIMD, cgs, ms, B); break;
+          case 2: evaluate_polynomial_2(a, SIMD, cgs, ms, nterms, B); break;
+          case 3: evaluate_polynomial_3(a, SIMD, first, ls, cgs, ms, nterms, B); break;
+          case 4: evaluate_polynomial_4(a, SIMD, first, ls, cgs, ms, nterms, B); break;
+        }
+
+        if (B_flag)
+          for (int ii = 0; ii < SIMD; ii++)
+            if (block[ii] >= 0) Batom[block[ii]][ipoly] = B[ii];
+        const double *icoeffs = coeffs[mu][ipoly];
 #pragma clang loop vectorize(disable)
-      for (int p = 0; p < ndensity; p++) {
-        const double coeff = icoeffs[p];
-        for (int ii = 0; ii < SIMD; ii++)
-          rho[p * SIMD + ii] += B[ii] * coeff;
+        for (int p = 0; p < ndensity; p++) {
+          const double coeff = icoeffs[p];
+          for (int ii = 0; ii < SIMD; ii++)
+            rho[p * SIMD + ii] += B[ii] * coeff;
+        }
+        // <--------- Type Derivatives ---------->
+        // calculate the self-term \delta_i U_i
+        if (dEdtype_flag)
+          for (int itype = 1; itype <= atom->ntypes; itype++) {
+            const double *icoeffs_type = coeffs[map[itype]][ipoly];
+            double *rho_type = rho_mu + (itype - 1) * ndensity * SIMD;
+#pragma clang loop vectorize(disable)
+            for (int p = 0; p < ndensity; p++) {
+              const double coeff = icoeffs_type[p];
+              for (int ii = 0; ii < SIMD; ii++)
+                rho_type[p * SIMD + ii] += B[ii] * coeff;
+            }
+          }
       }
-      // <--------- Species ---------->
-      if (dEdmu_flag)
+      stamp(print_kernel_timing, times, 4, t_last);
+
+      // <--------- Type Derivatives ---------->
+      if (dEdtype_flag)
         for (int itype = 1; itype <= atom->ntypes; itype++) {
-          const double *icoeffs_type = coeffs[map[itype]][ipoly_local];
-          double *rho_type = rho_mu + (itype - 1) * ndensity * SIMD;
-#pragma clang loop vectorize(disable)
-          for (int p = 0; p < ndensity; p++) {
-            const double coeff = icoeffs_type[p];
-            for (int ii = 0; ii < SIMD; ii++)
-              rho_type[p * SIMD + ii] += B[ii] * coeff;
+          double e[SIMD];
+          for (int ii = 0; ii < SIMD; ii++)
+            e[ii] = E0[map[itype]];
+          fs_embedding(&fs_params[0][0], ndensity, rho_mu + (itype - 1) * ndensity * SIMD, SIMD, e);
+          for (int ii = 0; ii < SIMD; ii++) {
+            const int i = block[ii];
+            if (i >= 0) dEdtype[i][itype - 1] += e[ii];
           }
         }
-    }
-    stamp(print_kernel_timing, times, 4, t_last);
 
-    // <--------- Species ---------->
-    if (dEdmu_flag)
-      for (int itype = 1; itype <= atom->ntypes; itype++) {
-        double e[SIMD];
-        for (int ii = 0; ii < SIMD; ii++)
-          e[ii] = E0[map[itype]];
-        fs_embedding(&fs_params[0][0], ndensity, rho_mu + (itype - 1) * ndensity * SIMD, SIMD, e);
-        for (int ii = 0; ii < SIMD; ii++) {
-          const int i = ilist[ii0 + ii];
-          if (i >= 0) dEdmu[i][itype - 1] += e[ii];
-        }
-      }
-
-    // <---------- Embedding Phase ---------->
-    for (int ii = 0; ii < SIMD; ii++)
-      evdwl[ii] = E0[mu];
-    fs_embedding(&fs_params[0][0], ndensity, rho, SIMD, evdwl);
-    for (int ii = 0; ii < SIMD; ii++) {
-      const int i = ilist[ii0 + ii];
-      if (i >= 0) { // skip padded atoms
-        const double iscale = scale[type[i]][type[i]];
-        evdwl[ii] *= iscale;
-        for (int p = 0; p < ndensity; p++)
-          dEdrho[p * SIMD + ii] *= iscale;
-      }
-    }
-    stamp(print_kernel_timing, times, 5, t_last);
-
-    // <---------- Weights Phase ---------->
-    for (int ipoly = 0; ipoly < group_first[igroup + 1] - group_first[igroup]; ipoly++) {
-      const double *icoeffs = coeffs[mu][ipoly];
-      double dEdBi[SIMD] = {};
-      for (int p = 0; p < ndensity; p++)
-        for (int ii = 0; ii < SIMD; ii++)
-          dEdBi[ii] += dEdrho[p * SIMD + ii] * icoeffs[p];
+      // <---------- Embedding Phase ---------->
       for (int ii = 0; ii < SIMD; ii++)
-        dEdB[ipoly * SIMD + ii] = dEdBi[ii];
-    }
-    stamp(print_kernel_timing, times, 6, t_last);
-
-    // <---------- Backward Mixing Phase ---------->
-    switch (nrad_per_pass) {
-      case 4: ComputeBackwardMix<4>(igroup); break;
-      case 8: ComputeBackwardMix<8>(igroup); break;
-      case 12: ComputeBackwardMix<12>(igroup); break;
-      case 16: ComputeBackwardMix<16>(igroup); break;
-    }
-    stamp(print_kernel_timing, times, 7, t_last);
-
-    // <---------- Force Phase ---------->
-    for (int ii = 0; ii < SIMD; ii++) {
-      const int i = ilist[ii0 + ii];
-      if (i < 0) continue;
-      switch (lmax) {
-        case 2: ComputeForce<2>(ii, i, jcounti[ii], mu, evdwl[ii]); break;
-        case 3: ComputeForce<3>(ii, i, jcounti[ii], mu, evdwl[ii]); break;
-        case 4: ComputeForce<4>(ii, i, jcounti[ii], mu, evdwl[ii]); break;
-        case 5: ComputeForce<5>(ii, i, jcounti[ii], mu, evdwl[ii]); break;
-      }
-      // <--------- Species ---------->
-      if (dEdmu_flag)
-        switch (lmax) {
-          case 2: ComputeSpecies<2>(ii, i, jcounti[ii]); break;
-          case 3: ComputeSpecies<3>(ii, i, jcounti[ii]); break;
-          case 4: ComputeSpecies<4>(ii, i, jcounti[ii]); break;
-          case 5: ComputeSpecies<5>(ii, i, jcounti[ii]); break;
+        evdwl[ii] = E0[mu];
+      fs_embedding(&fs_params[0][0], ndensity, rho, SIMD, evdwl);
+      for (int ii = 0; ii < SIMD; ii++) {
+        const int i = block[ii];
+        if (i >= 0) { // skip padded atoms
+          const double iscale = scale[type[i]][type[i]];
+          evdwl[ii] *= iscale;
+          for (int p = 0; p < ndensity; p++)
+            dEdrho[p * SIMD + ii] *= iscale;
         }
-      stamp(print_kernel_timing, times, 8, t_last);
+      }
+      stamp(print_kernel_timing, times, 5, t_last);
+
+      // <---------- Weights Phase ---------->
+      for (int ipoly = 0; ipoly < npolys; ipoly++) {
+        const double *icoeffs = coeffs[mu][ipoly];
+        double dEdBi[SIMD] = {};
+        for (int p = 0; p < ndensity; p++)
+          for (int ii = 0; ii < SIMD; ii++)
+            dEdBi[ii] += dEdrho[p * SIMD + ii] * icoeffs[p];
+        for (int ii = 0; ii < SIMD; ii++)
+          dEdB[ipoly * SIMD + ii] = dEdBi[ii];
+      }
+      stamp(print_kernel_timing, times, 6, t_last);
+
+      // <---------- Backward Mixing Phase ---------->
+      switch (nrad_per_pass) {
+        case 4: ComputeBackwardMix<4>(); break;
+        case 8: ComputeBackwardMix<8>(); break;
+        case 12: ComputeBackwardMix<12>(); break;
+        case 16: ComputeBackwardMix<16>(); break;
+      }
+      stamp(print_kernel_timing, times, 7, t_last);
+
+      // <---------- Force Phase ---------->
+      for (int ii = 0; ii < SIMD; ii++) {
+        const int i = block[ii];
+        if (i < 0) continue;
+        switch (lmax) {
+          case 2: ComputeForce<2>(ii, i, jcounti[ii], mu, evdwl[ii]); break;
+          case 3: ComputeForce<3>(ii, i, jcounti[ii], mu, evdwl[ii]); break;
+          case 4: ComputeForce<4>(ii, i, jcounti[ii], mu, evdwl[ii]); break;
+          case 5: ComputeForce<5>(ii, i, jcounti[ii], mu, evdwl[ii]); break;
+        }
+        // <--------- Type Derivatives ---------->
+        if (dEdtype_flag)
+          switch (lmax) {
+            case 2: ComputeTypeDerivative<2>(ii, i, jcounti[ii]); break;
+            case 3: ComputeTypeDerivative<3>(ii, i, jcounti[ii]); break;
+            case 4: ComputeTypeDerivative<4>(ii, i, jcounti[ii]); break;
+            case 5: ComputeTypeDerivative<5>(ii, i, jcounti[ii]); break;
+          }
+        stamp(print_kernel_timing, times, 8, t_last);
+      }
     }
   }
 
-  // <--------- Species ---------->
-  if (dEdmu_flag) comm->reverse_comm(this);
+  // <--------- Type Derivatives ---------->
+  if (dEdtype_flag) comm->reverse_comm(this);
 
   if (vflag_fdotr) virial_fdotr_compute();
 
@@ -863,7 +761,6 @@ void PairPEACE::coeff(int narg, char **arg)
 
   destroy_arrays();
   maxneigh = 0;
-  alloc_inum = 0;
 
   // read grace yaml
   YAML_PACE::Node root = YAML_PACE::LoadFile(potential_file_name);
@@ -907,109 +804,74 @@ void PairPEACE::coeff(int narg, char **arg)
 
   YAML_PACE::Node functions = root["functions"];
 
-  // count polynomials
-  max_npolys = 0;
-  int total_polys = 0;
-  int total_terms = 0;
+  // all elements share element 0's polynomials; only their coefficients differ
+  npolys = (int) functions[0].size();
   ndensity = (int) functions[0][0]["coeff"].size();
-  for (int mu = 0; mu < nelements; mu++) {
-    for (auto poly_node : functions[mu])
-      total_terms += (int) poly_node["gen_cgs"].size();
-    max_npolys = MAX(max_npolys, (int) functions[mu].size());
-    total_polys += (int) functions[mu].size();
+  for (int mu = 1; mu < nelements; mu++) {
+    bool same = (int) functions[mu].size() == npolys;
+    for (int ipoly = 0; same && ipoly < npolys; ipoly++)
+      for (const char *key : {"ls", "ns", "ms_combs", "gen_cgs", "rank"}) {
+        YAML_PACE::Node f = functions[mu][ipoly][key];
+        YAML_PACE::Node f0 = functions[0][ipoly][key];
+        same = same && (f && f0 ? YAML_PACE::Dump(f) == YAML_PACE::Dump(f0) : !f && !f0);
+      }
+    if (!same) error->all(FLERR, "PEACE requires one polynomial basis for all elements, {} differs", element_names[mu]);
   }
+  int total_terms = 0;
+  for (auto poly_node : functions[0])
+    total_terms += (int) poly_node["gen_cgs"].size();
 
-  // create initial arrays for all polynomials (possibly redundant)
-  memory->create(group_first, nelements + 1, "peace:group_first");
-  memory->create(poly_order, total_polys, "peace:poly_order");
-  memory->create(poly_term_first, total_polys + 1, "peace:poly_term_first");
+  memory->create(poly_order, npolys, "peace:poly_order");
+  memory->create(poly_term_first, npolys + 1, "peace:poly_term_first");
   int **poly_ias;
-  memory->create(poly_ias, total_polys, MAX_ORDER, "peace:poly_ias");
-  memory->create(poly_ls, total_polys, MAX_ORDER, "peace:poly_ls");
+  memory->create(poly_ias, npolys, MAX_ORDER, "peace:poly_ias");
+  memory->create(poly_ls, npolys, MAX_ORDER, "peace:poly_ls");
   memory->create(poly_ms, total_terms, MAX_ORDER, "peace:poly_ms");
   memory->create(poly_cgs, total_terms, "peace:poly_cgs");
-  memory->create(coeffs, nelements, max_npolys, ndensity, "peace:coeffs");
+  memory->create(coeffs, nelements, npolys, ndensity, "peace:coeffs");
+  for (int mu = 0; mu < nelements; mu++)
+    for (int ipoly = 0; ipoly < npolys; ipoly++) {
+      std::vector<double> coeff = functions[mu][ipoly]["coeff"].as<std::vector<double>>();
+      memcpy(coeffs[mu][ipoly], coeff.data(), ndensity * sizeof(double));
+    }
 
-  // lambda to determine if groups of polynomials (elements) are identical
-  auto same_basis = [&](int group1, int group2) {
-    // 1 check number of polynomials in group
-    const int first1 = group_first[group1], first2 = group_first[group2];
-    const int count = group_first[group1 + 1] - first1;
-    if (count != group_first[group2 + 1] - first2)
-      return false;
-    // 2 check number of terms
-    const int term1 = poly_term_first[first1], term2 = poly_term_first[first2];
-    const int nterms = poly_term_first[first1 + count] - term1;
-    if (nterms != poly_term_first[first2 + count] - term2)
-      return false;
-    // 3 compare all entries
-    return !memcmp(poly_order + first1, poly_order + first2, count * sizeof(int)) &&
-        !memcmp(poly_ias[first1], poly_ias[first2], count * MAX_ORDER * sizeof(int)) &&
-        !memcmp(poly_ls[first1], poly_ls[first2], count * MAX_ORDER * sizeof(int)) &&
-        !memcmp(poly_ms[term1], poly_ms[term2], nterms * MAX_ORDER * sizeof(int)) &&
-        !memcmp(poly_cgs + term1, poly_cgs + term2, nterms * sizeof(double));
-  };
-
-  // read polynomials and create mu (element) groups
-  memory->create(mu_group, nelements, "peace:mu_group");
-  ngroups = npolys = 0;
+  // read polynomials
   poly_term_first[0] = 0;
-  group_first[0] = 0;
-  for (int mu = 0; mu < nelements; mu++) {
-    memset(coeffs[mu][0], 0, max_npolys * ndensity * sizeof(double));
-    int ipoly = npolys;
-    int iterm = poly_term_first[npolys];
-    for (auto poly_node : functions[mu]) {
-      std::vector<int> ls = poly_node["ls"].as<std::vector<int>>();
-      std::vector<int> ns = poly_node["ns"].IsSequence()
-          ? poly_node["ns"].as<std::vector<int>>()
-          : std::vector<int>(ls.size(), poly_node["ns"].as<int>());
-      std::vector<int> ms = poly_node["ms_combs"].as<std::vector<int>>();
-      std::vector<double> cgs = poly_node["gen_cgs"].as<std::vector<double>>();
-      std::vector<double> coeff = poly_node["coeff"].as<std::vector<double>>();
-      int order = poly_node["rank"].as<int>((int) ls.size());
+  int iterm = 0;
+  for (int ipoly = 0; ipoly < npolys; ipoly++) {
+    YAML_PACE::Node poly_node = functions[0][ipoly];
+    std::vector<int> ls = poly_node["ls"].as<std::vector<int>>();
+    std::vector<int> ns = poly_node["ns"].IsSequence()
+        ? poly_node["ns"].as<std::vector<int>>()
+        : std::vector<int>(ls.size(), poly_node["ns"].as<int>());
+    std::vector<int> ms = poly_node["ms_combs"].as<std::vector<int>>();
+    std::vector<double> cgs = poly_node["gen_cgs"].as<std::vector<double>>();
+    int order = poly_node["rank"].as<int>((int) ls.size());
 
-      poly_order[ipoly] = order;
-      memset(poly_ias[ipoly], 0, MAX_ORDER * sizeof(int));
-      memset(poly_ls[ipoly], 0, MAX_ORDER * sizeof(int));
-      for (int t = 0; t < order; t++) {
-        poly_ls[ipoly][t] = ls[t];
-        poly_ias[ipoly][t] = ns[t] - 1;
-        lmax = MAX(lmax, ls[t]);
-      }
-      // sort order 3/4 ms by a so we can use once and overwrite
-      for (int m1 = -MAX_L; m1 <= MAX_L; m1++)
-        for (int m2 = -MAX_L; m2 <= MAX_L; m2++)
-          for (int term = 0; term < (int) cgs.size(); term++) {
-            const int *m = &ms[term * order];
-            if (order == 4   ? m[0] != m1 || m[1] != m2
-                : order == 3 ? m[2] != m1 || m2 != 0
-                             : m1 != 0 || m2 != 0)
-              continue;
-            memset(poly_ms[iterm], 0, MAX_ORDER * sizeof(int));
-            for (int t = 0; t < order; t++)
-              poly_ms[iterm][t] = m[t] + ls[t];
-            poly_cgs[iterm++] = cgs[term];
-          }
-      memcpy(coeffs[mu][ipoly - npolys], coeff.data(), ndensity * sizeof(double));
-      poly_term_first[++ipoly] = iterm;
+    poly_order[ipoly] = order;
+    memset(poly_ias[ipoly], 0, MAX_ORDER * sizeof(int));
+    memset(poly_ls[ipoly], 0, MAX_ORDER * sizeof(int));
+    for (int t = 0; t < order; t++) {
+      poly_ls[ipoly][t] = ls[t];
+      poly_ias[ipoly][t] = ns[t] - 1;
+      lmax = MAX(lmax, ls[t]);
     }
-    group_first[ngroups + 1] = ipoly;
-    mu_group[mu] = 0;
-    while (mu_group[mu] < ngroups && !same_basis(mu_group[mu], ngroups))
-      mu_group[mu]++;
-    if (mu_group[mu] == ngroups) {
-      ngroups++;
-      npolys = ipoly;
-    }
+    // sort order 3/4 ms by a so we can use once and overwrite
+    for (int m1 = -MAX_L; m1 <= MAX_L; m1++)
+      for (int m2 = -MAX_L; m2 <= MAX_L; m2++)
+        for (int term = 0; term < (int) cgs.size(); term++) {
+          const int *m = &ms[term * order];
+          if (order == 4   ? m[0] != m1 || m[1] != m2
+              : order == 3 ? m[2] != m1 || m2 != 0
+                           : m1 != 0 || m2 != 0)
+            continue;
+          memset(poly_ms[iterm], 0, MAX_ORDER * sizeof(int));
+          for (int t = 0; t < order; t++)
+            poly_ms[iterm][t] = m[t] + ls[t];
+          poly_cgs[iterm++] = cgs[term];
+        }
+    poly_term_first[ipoly + 1] = iterm;
   }
-  // resize to actual unique sizes
-  memory->grow(group_first, ngroups + 1, "peace:group_first");
-  memory->grow(poly_order, npolys, "peace:poly_order");
-  memory->grow(poly_term_first, npolys + 1, "peace:poly_term_first");
-  memory->grow(poly_ls, npolys, MAX_ORDER, "peace:poly_ls");
-  memory->grow(poly_ms, poly_term_first[npolys], MAX_ORDER, "peace:poly_ms");
-  memory->grow(poly_cgs, poly_term_first[npolys], "peace:poly_cgs");
   if (lmax < 2 || lmax > MAX_L)
     error->all(FLERR, "PEACE supports lmax 2 to {}, model has {}", MAX_L, lmax);
 
@@ -1050,16 +912,12 @@ void PairPEACE::coeff(int narg, char **arg)
   memset(W[al_first[lmax + 1]], 0, (MIX_TILE - 1) * nrad_A * sizeof(double));
 
   // map each a entry to its polynomial
-  memory->create(a_ipoly, ngroups, al_first[lmax + 1], "peace:a_ipoly");
-  for (int group = 0; group < ngroups; group++)
-    for (int ia = 0; ia < al_first[lmax + 1]; ia++)
-      a_ipoly[group][ia] = max_npolys;
-  for (int group = 0; group < ngroups; group++)
-    for (int ipoly = group_first[group]; ipoly < group_first[group + 1]; ipoly++)
-      for (int t = 0; t < poly_order[ipoly]; t++) {
-        const int ia = poly_ias[ipoly][t];
-        a_ipoly[group][ia] = ipoly - group_first[group];
-      }
+  memory->create(a_ipoly, al_first[lmax + 1], "peace:a_ipoly");
+  for (int ia = 0; ia < al_first[lmax + 1]; ia++)
+    a_ipoly[ia] = npolys;
+  for (int ipoly = 0; ipoly < npolys; ipoly++)
+    for (int t = 0; t < poly_order[ipoly]; t++)
+      a_ipoly[poly_ias[ipoly][t]] = ipoly;
 
   // record the start of each a entry
   // a is flat due to different entry lengths (2l+1)
@@ -1186,13 +1044,10 @@ void PairPEACE::coeff(int narg, char **arg)
   dBda = a;
   dEdrho = rho;
   int neigh_scratch_size = MAX(nrad + lm_size(lmax), 2 * lm_size(lmax)) * NEIGH_SIMD;
-  // <--------- Species ---------->
-  neigh_scratch_size = MAX(neigh_scratch_size, (lm_size(lmax) + 2 * nrad) * NEIGH_SIMD);
+  neigh_scratch_size = MAX(neigh_scratch_size, (lm_size(lmax) + 2 * nrad) * NEIGH_SIMD); // Type Deriv
   memory->create(neigh_scratch, neigh_scratch_size, "peace:neigh_scratch");
-  memory->create(dEdB, (max_npolys + 1) * SIMD, "peace:dEdB");
-  memory->create(element_batches, nelements, SIMD, "peace:element_batches");
-  memory->create(element_natoms, nelements, "peace:element_natoms");
-  memset(dEdB + max_npolys * SIMD, 0, SIMD * sizeof(double));
+  memory->create(dEdB, (npolys + 1) * SIMD, "peace:dEdB");
+  memset(dEdB + npolys * SIMD, 0, SIMD * sizeof(double));
 
   // standard type/element map
   const int n = atom->ntypes;
@@ -1224,8 +1079,7 @@ void PairPEACE::init_style()
 
   neighbor->add_request(this, NeighConst::REQ_FULL);
 
-  // <--------- Species ---------->
-  comm_reverse = atom->ntypes;
+  comm_reverse = atom->ntypes; // Type Deriv
 }
 
 double PairPEACE::init_one(int i, int j)
@@ -1237,26 +1091,28 @@ double PairPEACE::init_one(int i, int j)
 
 void *PairPEACE::extract(const char *str, int &dim)
 {
-  // <--------- Species ---------->
-  if (strcmp(str, "dEdmu_flag") == 0 && !kokkosable) {
+  if (strcmp(str, "dEdtype_flag") == 0 && !kokkosable) {
     dim = 0;
-    return (void *) &dEdmu_flag;
+    return (void *) &dEdtype_flag;
   }
-  if (strcmp(str, "exact_energy") == 0 && !kokkosable) {
+  if (strcmp(str, "B_flag") == 0) {
     dim = 0;
-    return reinterpret_cast<void *>(&peace_exact_energy);
+    return (void *) &B_flag;
   }
   dim = 2;
   if (strcmp(str, "scale") == 0) return (void *) scale;
   return nullptr;
 }
 
-// <--------- Species ---------->
 void *PairPEACE::extract_peratom(const char *str, int &ncol)
 {
-  if (strcmp(str, "dEdmu") == 0) {
+  if (strcmp(str, "dEdtype") == 0) {
     ncol = atom->ntypes;
-    return (void *) dEdmu;
+    return (void *) dEdtype;
+  }
+  if (strcmp(str, "B") == 0) {
+    ncol = npolys;
+    return (void *) Batom;
   }
   return nullptr;
 }
@@ -1267,7 +1123,7 @@ int PairPEACE::pack_reverse_comm(int n, int first, double *buf)
   int m = 0;
   for (int i = first; i < first + n; i++)
     for (int itype = 1; itype <= ntypes; itype++)
-      buf[m++] = dEdmu[i][itype - 1];
+      buf[m++] = dEdtype[i][itype - 1];
   return m;
 }
 
@@ -1277,10 +1133,10 @@ void PairPEACE::unpack_reverse_comm(int n, int *list, double *buf)
   int m = 0;
   for (int i = 0; i < n; i++)
     for (int itype = 1; itype <= ntypes; itype++)
-      dEdmu[list[i]][itype - 1] += buf[m++];
+      dEdtype[list[i]][itype - 1] += buf[m++];
 }
 
-void PairPEACE::resize_work_arrays(int max_jnum, int inum)
+void PairPEACE::resize_work_arrays(int max_jnum)
 {
   max_jnum = (max_jnum + NEIGH_SIMD - 1) / NEIGH_SIMD * NEIGH_SIMD;
 
@@ -1297,10 +1153,5 @@ void PairPEACE::resize_work_arrays(int max_jnum, int inum)
         rnorms[ii][jj] = 1.0;
         rhats[ii][0][jj] = rhats[ii][1][jj] = rhats[ii][2][jj] = 0.0;
       }
-  }
-  inum += nelements * (SIMD - 1);
-  if (alloc_inum < inum) {
-    memory->grow(ilist_sorted, inum, "peace:ilist_sorted");
-    alloc_inum = inum;
   }
 }

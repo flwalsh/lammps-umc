@@ -68,7 +68,6 @@ template <class DeviceType> class PairPEACEKokkos : public PairPEACE {
 
   typename AT::t_neighbors_2d d_neighbors;
   typename AT::t_int_1d_randomread d_ilist;
-  typename AT::t_int_1d d_ilist_sorted;
   typename AT::t_int_1d_randomread d_numneigh;
 
   DAT::ttransform_kkacc_1d k_eatom;
@@ -101,9 +100,11 @@ template <class DeviceType> class PairPEACEKokkos : public PairPEACE {
   Kokkos::View<KK_FLOAT *, DeviceType> d_e_embed;
   Kokkos::View<KK_FLOAT **, Kokkos::LayoutLeft, DeviceType> d_rho, d_dEdrho;
 
+  Kokkos::DualView<double **, Kokkos::LayoutRight, DeviceType> k_Batom;
+  Kokkos::View<double **, Kokkos::LayoutRight, DeviceType> d_Batom;
+
   Kokkos::View<int *, DeviceType> d_jcount;
   Kokkos::View<int *, DeviceType> d_mu;
-  Kokkos::View<int *, DeviceType> d_mu_group;
   Kokkos::View<KK_FLOAT **, Kokkos::LayoutRight, DeviceType> d_rnorms;
   Kokkos::View<KK_FLOAT **[3], Kokkos::LayoutRight, DeviceType> d_rhats;
   Kokkos::View<int **, Kokkos::LayoutRight, DeviceType> d_nearest;
@@ -117,11 +118,10 @@ template <class DeviceType> class PairPEACEKokkos : public PairPEACE {
   Kokkos::View<KK_FLOAT *, DeviceType> d_E0;
   Kokkos::View<KK_FLOAT **[4], Kokkos::LayoutRight, DeviceType> d_zbl_splines;
 
-  Kokkos::View<int *, Kokkos::LayoutRight, DeviceType> d_group_first;
   Kokkos::View<int *, Kokkos::LayoutRight, DeviceType> d_poly_order;
   Kokkos::View<int *, Kokkos::LayoutRight, DeviceType> d_poly_term_first;
   Kokkos::View<int **, Kokkos::LayoutRight, DeviceType> d_poly_ms;
-  Kokkos::View<int **, Kokkos::LayoutRight, DeviceType> d_a_ipoly;
+  Kokkos::View<int *, Kokkos::LayoutRight, DeviceType> d_a_ipoly;
   Kokkos::View<int **, Kokkos::LayoutRight, DeviceType> d_poly_a_first;
   Kokkos::View<int **, Kokkos::LayoutRight, DeviceType> d_poly_ls;
   Kokkos::View<KK_FLOAT *, Kokkos::LayoutRight, DeviceType> d_poly_cgs;

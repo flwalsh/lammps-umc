@@ -29,7 +29,6 @@
 #include "pair_peace_impl.h"
 #include "platform.h"
 
-#include <Kokkos_Sort.hpp>
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
 
@@ -53,6 +52,7 @@ template <class DeviceType> PairPEACEKokkos<DeviceType>::~PairPEACEKokkos()
   memoryKK->destroy_kokkos(k_eatom, eatom);
   memoryKK->destroy_kokkos(k_vatom, vatom);
   memoryKK->destroy_kokkos(k_cvatom, cvatom);
+  memoryKK->destroy_kokkos(k_Batom, Batom);
 }
 
 template <class DeviceType> void PairPEACEKokkos<DeviceType>::grow()
@@ -72,8 +72,8 @@ template <class DeviceType> void PairPEACEKokkos<DeviceType>::grow()
     d_dBda = d_a;
     d_dEdrho = d_rho;
 
-    MemKK::realloc_kokkos(d_dEdB, "peace:dEdB", chunk_size, max_npolys + 1);
-    Kokkos::deep_copy(Kokkos::subview(d_dEdB, Kokkos::ALL, max_npolys), 0.0); // padding
+    MemKK::realloc_kokkos(d_dEdB, "peace:dEdB", chunk_size, npolys + 1);
+    Kokkos::deep_copy(Kokkos::subview(d_dEdB, Kokkos::ALL, npolys), 0.0); // padding
     MemKK::realloc_kokkos(d_jcount, "peace:jcount", chunk_size);
     MemKK::realloc_kokkos(d_mu, "peace:mu", chunk_size);
   }
@@ -114,7 +114,7 @@ void PairPEACEKokkos<DeviceType>::launch_backward_mix()
   const int teams = (chunk_size + TEAM_SIZE - 1) / TEAM_SIZE;
   Kokkos::TeamPolicy<DeviceType, Tag> policy(lm_size(lmax) * teams, TEAM_SIZE);
   policy.set_scratch_size(0, Kokkos::PerTeam(ScratchViewType::shmem_size(MIX_TILE * NRAD) +
-                                         IntScratchViewType::shmem_size(ngroups * MIX_TILE)));
+                                         IntScratchViewType::shmem_size(MIX_TILE)));
   Kokkos::parallel_for("ComputeBackwardMix", policy, *this);
 }
 
@@ -153,22 +153,15 @@ template <class DeviceType> void PairPEACEKokkos<DeviceType>::compute(int eflag_
   d_ilist = k_list->d_ilist;
   const int inum = list->inum;
 
-  if (ngroups > 1) {
-    if ((int) d_ilist_sorted.extent(0) < inum)
-      MemKK::realloc_kokkos(d_ilist_sorted, "peace:ilist_sorted", inum);
-    Kokkos::parallel_for("SortKey", Kokkos::RangePolicy<DeviceType>(0, inum), KOKKOS_CLASS_LAMBDA(const int ii) {
-      d_ilist_sorted(ii) = d_mu_group(d_map(type(d_ilist[ii]))) * inum + ii;
-    });
-    Kokkos::sort(DeviceType(), Kokkos::subview(d_ilist_sorted, Kokkos::make_pair(0, inum)));
-    Kokkos::parallel_for("SortOrder", Kokkos::RangePolicy<DeviceType>(0, inum), KOKKOS_CLASS_LAMBDA(const int ii) {
-      d_ilist_sorted(ii) = d_ilist[d_ilist_sorted(ii) % inum];
-    });
-    d_ilist = d_ilist_sorted;
-  }
-
   chunk_size = MIN(chunksize, inum);
 
   grow();
+
+  if (B_flag) {
+    memoryKK->grow_kokkos(k_Batom, Batom, atom->nmax, npolys, "peace:Batom");
+    d_Batom = k_Batom.template view<DeviceType>();
+    Kokkos::deep_copy(d_Batom, 0.0);
+  }
 
   EV_FLOAT ev;
   double times[9] = {};
@@ -211,7 +204,7 @@ template <class DeviceType> void PairPEACEKokkos<DeviceType>::compute(int eflag_
     Kokkos::parallel_for("ComputeEmbedding", Range<TagPairPEACEComputeEmbedding>(0, chunk_size), *this);
     stamp(print_kernel_timing, times, 5, t_last);
 
-    Kokkos::parallel_for("ComputeWeights", Range<TagPairPEACEComputeWeights>(0, chunk_size * max_npolys), *this);
+    Kokkos::parallel_for("ComputeWeights", Range<TagPairPEACEComputeWeights>(0, chunk_size * npolys), *this);
     stamp(print_kernel_timing, times, 6, t_last);
 
     switch ((nrad_A + 3) / 4) {
@@ -245,6 +238,11 @@ template <class DeviceType> void PairPEACEKokkos<DeviceType>::compute(int eflag_
   if (eflag_global) eng_vdwl += ev.evdwl;
   if (vflag_global)
     for (int k = 0; k < 6; k++) virial[k] += ev.v[k];
+
+  if (B_flag) {
+    k_Batom.modify_device();
+    k_Batom.sync_host();
+  }
 
   if (eflag_atom) {
     k_eatom.modify_device();
@@ -284,22 +282,20 @@ template <class DeviceType> void PairPEACEKokkos<DeviceType>::coeff(int narg, ch
   to_device(d_rln_splines, &rln_splines[0][0][0], nbins, 4, nrad);
   to_device(d_z_ln, &z_ln[0][0], nelements, nrad);
   if (subtract_zbl) to_device(d_zbl_splines, &zbl_splines[0][0][0], nbins, nelements * (nelements + 1) / 2);
-  to_device(d_mu_group, mu_group, nelements);
-  to_device(d_group_first, group_first, ngroups + 1);
   to_device(d_poly_order, poly_order, npolys);
   to_device(d_poly_term_first, poly_term_first, npolys + 1);
   to_device(d_poly_a_first, &poly_a_first[0][0], npolys, MAX_ORDER);
   to_device(d_poly_ls, &poly_ls[0][0], npolys, MAX_ORDER);
   to_device(d_poly_ms, &poly_ms[0][0], poly_term_first[npolys], MAX_ORDER);
   to_device(d_poly_cgs, poly_cgs, poly_term_first[npolys]);
-  to_device(d_a_ipoly, &a_ipoly[0][0], ngroups, al_first[lmax + 1]);
+  to_device(d_a_ipoly, a_ipoly, al_first[lmax + 1]);
   to_device(d_W, &W[0][0], al_first[lmax + 1], nrad_A);
   to_device(d_al_first, al_first, lmax + 2);
   to_device(d_a_first, a_first, al_first[lmax + 1] + 1);
 
-  MemKK::realloc_kokkos(d_coeffs, "peace:coeffs", nelements, max_npolys, ndensity);
+  MemKK::realloc_kokkos(d_coeffs, "peace:coeffs", nelements, npolys, ndensity);
   auto h_coeffs = Kokkos::create_mirror_view(d_coeffs);
-  Kokkos::deep_copy(h_coeffs, Kokkos::View<double ***, Kokkos::LayoutRight, Kokkos::HostSpace>(&coeffs[0][0][0], nelements, max_npolys, ndensity));
+  Kokkos::deep_copy(h_coeffs, Kokkos::View<double ***, Kokkos::LayoutRight, Kokkos::HostSpace>(&coeffs[0][0][0], nelements, npolys, ndensity));
   Kokkos::deep_copy(d_coeffs, h_coeffs);
 
   max_terms = max_dB = 0;
@@ -354,10 +350,10 @@ template <class DeviceType> double PairPEACEKokkos<DeviceType>::memory_usage()
       d_rhats.span() + d_z_ln.span() + d_rln_splines.span() + d_fs_params.span() +
       d_E0.span() + d_zbl_splines.span() + d_scale.span() +
       d_poly_cgs.span() + d_coeffs.span() + d_W.span() + d_dEdB.span();
-  const size_t int_values = d_ilist_sorted.span() + d_jcount.span() + d_mu.span() + d_mu_group.span() +
+  const size_t int_values = d_jcount.span() + d_mu.span() +
       d_nearest.span() + d_map.span() + d_neigh_mu.span() + d_poly_order.span() +
       d_poly_term_first.span() + d_poly_ms.span() + d_a_ipoly.span() + d_poly_a_first.span() +
-      d_poly_ls.span() + d_group_first.span() + d_al_first.span() + d_a_first.span();
+      d_poly_ls.span() + d_al_first.span() + d_a_first.span();
   bytes += real_values * sizeof(KK_FLOAT) + int_values * sizeof(int);
 
   return bytes;
@@ -484,8 +480,6 @@ void PairPEACEKokkos<DeviceType>::operator()(TagPairPEACEComputeDensities, const
   if (ii >= chunk_size) return;
 
   const int mu = d_mu(ii);
-  const int igroup = d_mu_group(mu);
-  if (ipoly < d_group_first(igroup) || ipoly >= d_group_first(igroup + 1)) return;
   const int *first = &d_poly_a_first(ipoly, 0);
   const int *ls = &d_poly_ls(ipoly, 0);
   KK_FLOAT *dB_da = dB_da_shared.data() + team.team_rank();
@@ -500,9 +494,9 @@ void PairPEACEKokkos<DeviceType>::operator()(TagPairPEACEComputeDensities, const
     case 3: evaluate_polynomial_3(&d_a(ii, 0), d_a.stride(1), first, ls, cgs.data(), ms.data(), nterms, &B, dB_da); break;
     case 4: evaluate_polynomial_4(&d_a(ii, 0), d_a.stride(1), first, ls, cgs.data(), ms.data(), nterms, &B, dB_da); break;
   }
-  const int ipoly_local = ipoly - d_group_first(igroup);
+  if (B_flag) d_Batom(d_ilist[ii + chunk_offset], ipoly) = B;
   for (int p = 0; p < ndensity; p++)
-    Kokkos::atomic_add(&d_rho(ii, p), B * d_coeffs(mu, ipoly_local, p));
+    Kokkos::atomic_add(&d_rho(ii, p), B * d_coeffs(mu, ipoly, p));
 }
 
 template <class DeviceType>
@@ -543,9 +537,8 @@ void PairPEACEKokkos<DeviceType>::operator()(TagPairPEACEComputeBackwardMix<NRAD
   const int m = lm - l * l;
   const int ia_lo = d_al_first(l);
   const int ia_hi = d_al_first(l + 1);
-  const int igroup = ii < chunk_size ? d_mu_group(d_mu(ii)) : 0;
   ScratchViewType W_tile(team.team_scratch(0), MIX_TILE * NRAD);
-  IntScratchViewType a_ipoly_tile(team.team_scratch(0), ngroups * MIX_TILE);
+  IntScratchViewType a_ipoly_tile(team.team_scratch(0), MIX_TILE);
 
   KK_FLOAT dEdA_tile[NRAD] = {};
   for (int ia0 = ia_lo; ia0 < ia_hi; ia0 += MIX_TILE) {
@@ -554,15 +547,14 @@ void PairPEACEKokkos<DeviceType>::operator()(TagPairPEACEComputeBackwardMix<NRAD
       W_tile(itile) = ia < ia_hi && itile % NRAD < nrad_A ? d_W(ia, itile % NRAD) : 0.0;
     }
     // this staging seems important for A100 unfortunately
-    for (int itile = team.team_rank(); itile < ngroups * MIX_TILE; itile += team.team_size()) {
-      const int group = itile / MIX_TILE;
-      const int ia = ia0 + itile % MIX_TILE;
-      a_ipoly_tile(itile) = ia < ia_hi ? d_a_ipoly(group, ia) : max_npolys;
+    for (int itile = team.team_rank(); itile < MIX_TILE; itile += team.team_size()) {
+      const int ia = ia0 + itile;
+      a_ipoly_tile(itile) = ia < ia_hi ? d_a_ipoly(ia) : npolys;
     }
     team.team_barrier();
     if (ii < chunk_size)
       backward_mix<NRAD>(dEdA_tile, &d_dBda(ii, d_a_first(ia0) + m), (2 * l + 1) * d_dBda.stride(1),
-                         &d_dEdB(ii, 0), d_dEdB.stride(1), &a_ipoly_tile(igroup * MIX_TILE),
+                         &d_dEdB(ii, 0), d_dEdB.stride(1), a_ipoly_tile.data(),
                          W_tile.data(), NRAD, MIN(MIX_TILE, ia_hi - ia0));
     team.team_barrier();
   }

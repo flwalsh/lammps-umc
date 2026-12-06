@@ -43,25 +43,19 @@ class PairPEACE : public Pair {
   void *extract_peratom(const char *, int &) override;
   int pack_reverse_comm(int, int, double *) override;
   void unpack_reverse_comm(int, int *, double *) override;
-  void ComputeExactEnergy(int **, int, double *);
 
  protected:
   virtual void allocate();
   void destroy_arrays();
-  void resize_work_arrays(int max_jnum, int inum);
+  void resize_work_arrays(int max_jnum);
   int ComputeNeigh(int, int);
   template <int LMAX> void ComputeAi(int, int);
   void ComputeForwardMix();
-  template <int NRAD> void ComputeBackwardMix(int);
+  template <int NRAD> void ComputeBackwardMix();
   template <int LMAX> void ComputeForce(int, int, int, int, double);
-  template <int LMAX> void ComputeSpecies(int, int, int);
-  template <int LMAX> void ComputeExactBatch(const int *, int, int, int **, double *);
-  void ComputeEnergy(int, double *);
+  template <int LMAX> void ComputeTypeDerivative(int, int, int);
   void print_kernel_times(const double *) const;
 
-  int *mu_group;
-  int ngroups;
-  int *group_first;
   int lmax;
   int nrad_A;
   bool ldep;
@@ -72,7 +66,6 @@ class PairPEACE : public Pair {
   double *E0;
 
   double *dEdB;
-  int max_npolys;
 
   double **scale;
 
@@ -80,16 +73,18 @@ class PairPEACE : public Pair {
 
   int print_kernel_timing; // 'timing' keyword (default 0): 1 to log per-kernel times every step
 
-  int dEdmu_flag;
-  int nmax_dEdmu;
-  double **dEdmu;
+  int dEdtype_flag;
+  double **dEdtype;
   double *rho_mu;
+
+  int B_flag;
+  double **Batom;
 
   bool subtract_zbl;
   double ***zbl_splines;
 
   int *a_first;
-  int **a_ipoly;
+  int *a_ipoly;
   int *al_first;
   double **W;
 
@@ -108,11 +103,7 @@ class PairPEACE : public Pair {
   double *A, *dEdA;
   double *a, *dBda;
   double *rho, *dEdrho;
-  int *ilist_sorted;
-  int **element_batches;
-  int *element_natoms;
   int maxneigh;
-  int alloc_inum;
 
   int npolys;
   int *poly_order;
