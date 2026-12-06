@@ -40,6 +40,10 @@ class PairPEACE : public Pair {
   void init_style() override;
   double init_one(int, int) override;
   void *extract(const char *, int &) override;
+  void *extract_peratom(const char *, int &) override;
+  int pack_reverse_comm(int, int, double *) override;
+  void unpack_reverse_comm(int, int *, double *) override;
+  void ComputeExactEnergy(int **, int, double *);
 
  protected:
   virtual void allocate();
@@ -50,6 +54,9 @@ class PairPEACE : public Pair {
   void ComputeForwardMix();
   template <int NRAD> void ComputeBackwardMix(int);
   template <int LMAX> void ComputeForce(int, int, int, int, double);
+  template <int LMAX> void ComputeSpecies(int, int, int);
+  template <int LMAX> void ComputeExactBatch(const int *, int, int, int **, double *);
+  void ComputeEnergy(int, double *);
   void print_kernel_times(const double *) const;
 
   int *mu_group;
@@ -72,6 +79,11 @@ class PairPEACE : public Pair {
   int chunksize; // 'chunksize' keyword (default 65536): atoms per kokkos chunk
 
   int print_kernel_timing; // 'timing' keyword (default 0): 1 to log per-kernel times every step
+
+  int dEdmu_flag;
+  int nmax_dEdmu;
+  double **dEdmu;
+  double *rho_mu;
 
   bool subtract_zbl;
   double ***zbl_splines;

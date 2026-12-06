@@ -14,7 +14,9 @@
 #   Contributing author: Flynn Walsh
 # -------------------------------------------------------------------------
 """peacemaker input.yaml [-r | -rl] -- fit, then export the last checkpoint to saved_model.yaml
-peacemaker export CHECKPOINT [OUTPUT] -- write CHECKPOINT out for LAMMPS, to saved_model.yaml by default"""
+peacemaker export CHECKPOINT [OUTPUT] -- write CHECKPOINT out for LAMMPS, to saved_model.yaml by default
+peacemaker predict CHECKPOINT DATA.pkl.gz [OUTPUT] -- per-structure energies and force errors, to prediction.pkl.gz by default
+from peacemaker import PeaceCalculator -- ASE calculator, PeaceCalculator(CHECKPOINT, device="cpu")"""
 from __future__ import annotations
 
 import json
@@ -31,7 +33,10 @@ import pandas as pd
 import torch
 import torch.distributed as dist
 import yaml
+from ase.calculators.calculator import Calculator, all_changes
 from ase.data import atomic_numbers
+from ase.neighborlist import neighbor_list
+from ase.stress import full_3x3_to_voigt_6_stress
 from scipy.optimize import brentq
 from scipy.optimize._linesearch import line_search_wolfe1, line_search_wolfe2
 from scipy.spatial import ConvexHull
@@ -197,14 +202,14 @@ def learn_wrad(p, name, slot, nrows, nout, nin):
 def central_mixture(p, name, shared):
     embedding = p.params.get("central.embedding")
     if embedding is None:
-        embedding = learn(p, "central.embedding", len(p.element_map),
-                          p.central_rank, scale=p.central_rank ** -0.5)
+        ne = len(p.element_map)
+        embedding = learn(p, "central.embedding", ne, p.central_rank, fill=0.0)
         with torch.no_grad():
-            embedding[:, 0] = 1.0
+            embedding[torch.arange(ne), torch.arange(ne) % p.central_rank] = 1.0
     components = learn(p, name, p.central_rank, *shared.shape, fill=0.0)
     with torch.no_grad():
-        components[0].copy_(shared)
-    return lambda: torch.einsum("ir,r...->i...", embedding, components)
+        components[:] = shared
+    return embedding, components
 
 
 # --- radial basis ---
@@ -359,8 +364,8 @@ def build_radial(p, basis, nrad_A):
     else:
         crad = learn(p, "crad", nrad_A, nl, nk, scale=np.sqrt(2 / (nrad_A + nk)))
     if p.radial == "linear_max" and p.central_rank > 1:
-        crad = central_mixture(p, "crad", crad)
-        return lambda r, mu_i: torch.einsum("bnlk,bk->bnl", crad()[mu_i], basis(r))
+        E, crad = central_mixture(p, "crad", crad)
+        return lambda r, mu_i: torch.einsum("br,brnl->bnl", E[mu_i], torch.einsum("rnlk,bk->brnl", crad, basis(r)))
     return lambda r, mu_i: torch.einsum("nlk,bk->bnl", crad, basis(r))
 
 
@@ -374,8 +379,8 @@ def build_chemistry(p, nrad_A):
                 else learn(p, "z_proj", p.embedding_size, nrad_A))
         return lambda: (w @ (proj * p.embedding_size ** -0.5))[None, :, :, None]
     if p.radial == "linear_max" and p.central_rank > 1:
-        w = central_mixture(p, "z", learn(p, "z", ne, nrad_A, fill=fill))
-        return lambda: w()[:, :, :, None]
+        E, w = central_mixture(p, "z", learn(p, "z", ne, nrad_A, fill=fill))
+        return lambda: torch.einsum("ir,rjn->ijn", E, w)[:, :, :, None]
     stored, full = {"Z": ((ne,), (1, ne, 1, 1)),
                     "Zn": ((ne, nrad_A), (1, ne, nrad_A, 1)),
                     "Znl": ((ne, nrad_A, nl), (1, ne, nrad_A, nl)),
@@ -495,8 +500,8 @@ def build_B(p, A):
                 elif p.radial == "linear":
                     a = torch.einsum("ki,ail->akl", p.params[name][0, :nout], A_nlm)
                 elif p.central_rank > 1:
-                    w = torch.einsum("er,r...->e...", p.params["central.embedding"], p.params[name])
-                    a = torch.einsum("acki,aic->akc", w[:, row][mu_i], A_nlm[:, :, col])
+                    a = torch.einsum("rcki,aic->arkc", p.params[name][:, row], A_nlm[:, :, col])
+                    a = torch.einsum("ar,arkc->akc", p.params["central.embedding"][mu_i], a)
                 else:
                     a = torch.einsum("cki,aic->akc", p.params[name][row], A_nlm[:, :, col])
                 v = v * a[:, :, index]
@@ -589,7 +594,8 @@ def build_energy(p):
     return energy, layouts
 
 
-def energy_forces(energy, batch):
+# gradients=True also returns atomic energies and dE/dbond_vector for the ASE calculator
+def energy_forces(energy, batch, gradients=False):
     # func.grad because AOTAutograd refuses the double backward autograd.grad needs
     def energy_scalar(bond_vector):
         atomic_energy = energy({**batch, "bond_vector": bond_vector})
@@ -606,6 +612,8 @@ def energy_forces(energy, batch):
     ).index_add_(0, batch["ind_i"], energy_grad
     ).index_add_(0, batch["ind_j"], energy_grad, alpha=-1)
 
+    if gradients:
+        return total_energy, total_forces, atomic_energy, energy_grad
     return total_energy, total_forces
 
 
@@ -727,7 +735,7 @@ def load_batches(df, rcut, element_map, batch_size, rank, nreplicas, device,
         counts.append((nstruct, nat))
     totals = all_reduce(torch.tensor(np.array(counts).sum(0), dtype=DTYPE, device=device))
     # Keep this a Python float so torch.compile does not put a NumPy scalar on CPU.
-    return batches, totals, float(nbonds.sum() / natoms.sum())
+    return batches, totals, float(nbonds.sum() / natoms.sum()), plans[rank]
 
 
 def all_reduce(tensor):
@@ -785,6 +793,9 @@ def main(argv=None):
     if argv[0] == "export":
         export(argv[1], argv[2] if len(argv) > 2 else "saved_model.yaml")
         return 0
+    if argv[0] == "predict":
+        predict(argv[1], argv[2], argv[3] if len(argv) > 3 else "prediction.pkl.gz")
+        return 0
     restart = False
     if "-rl" in argv:
         restart = "checkpoint"
@@ -835,7 +846,7 @@ def main(argv=None):
     if fit_config.get("optimizer", "BFGS").lower() != "bfgs":
         raise SystemExit("peacemaker is BFGS only")
     test_filename = data_config.get("test_filename")
-    rcut = args_yaml.get("cutoff", 6.0)
+    rcut = float(args_yaml.get("cutoff", 6.0))
     subtract_zbl = data_config.get("subtract_zbl", False)
     seed = args_yaml.get("seed", 1)
     batch_size = fit_config.get("batch_size", 16)
@@ -876,6 +887,11 @@ def main(argv=None):
         report(f"ZBL core repulsion in the model: cutoff={rcut}")
     train_df = pd.read_pickle(data_config["filename"])
     test_df = pd.read_pickle(test_filename) if test_filename else None
+    test_size = data_config.get("test_size")
+    if test_df is None and test_size is not None:
+        train_df = train_df.reset_index(drop=True)
+        test_df = train_df.sample(frac=test_size, random_state=seed)
+        train_df = train_df.drop(test_df.index)
     if weighting is not None:
         weight_df(train_df, test_df,
                   weighting.get("DE", 1.0) if weighting["type"] == "energy_based" else None,
@@ -886,11 +902,11 @@ def main(argv=None):
     symbols = sorted({s for a in train_df["ase_atoms"] for s in a.get_chemical_symbols()})
     element_map = {s: i for i, s in enumerate(symbols)}
     report(f"Elements mapping: {element_map}")
-    train, train_totals, avg_n_neigh = load_batches(
+    train, train_totals, avg_n_neigh, _ = load_batches(
         train_df, rcut, element_map, batch_size, rank, world_size, device,
         report, "TRAIN")
     report(f"Average number of neighbors (computed): {avg_n_neigh}")
-    test, test_totals, _ = (None, None, None) if test_df is None else load_batches(
+    test, test_totals, _, _ = (None, None, None, None) if test_df is None else load_batches(
         test_df, rcut, element_map, test_batch_size, rank, world_size, device,
         report, "TEST")
 
@@ -1113,15 +1129,47 @@ def main(argv=None):
     return 0
 
 
+def load(checkpoint_file, device):
+    checkpoint = torch.load(checkpoint_file, map_location="cpu", weights_only=False)
+    p = Potential(**checkpoint["potential"], device=device)
+    energy, layouts = build_energy(p)
+    with torch.no_grad():
+        for w, saved in zip(p.params.values(), checkpoint["model"].values()):
+            w.copy_(saved.to(device))
+    return p, energy, layouts
+
+
+# --- predict ---
+
+def predict(checkpoint_file, data_file, filename, batch_size=256):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    p, energy, _ = load(checkpoint_file, device)
+    df = pd.read_pickle(data_file).reset_index(drop=True)
+    if len(df) == 0:
+        raise SystemExit(f"{data_file} has no structures")
+    batches, _, _, plan = load_batches(df, p.rcut, p.element_map, batch_size, 0, 1,
+                                       device, print, "PREDICT")
+    natoms = df["ase_atoms"].map(len).to_numpy()
+    out = df.drop(columns=["forces"])
+    for column in ("energy_predicted", "forces_rmse", "forces_max_error"):
+        out[column] = 0.0
+    for idx, batch in zip(plan, batches):
+        if len(idx):
+            total_energy, total_forces = energy_forces(energy, batch)
+            nat = int(natoms[idx].sum())
+            dforce = (total_forces - batch["true_force"])[:nat].detach().cpu().numpy()
+            starts = np.cumsum(natoms[idx]) - natoms[idx]
+            out.loc[idx, "energy_predicted"] = total_energy[:len(idx), 0].detach().cpu().numpy()
+            out.loc[idx, "forces_rmse"] = np.sqrt(np.add.reduceat((dforce * dforce).sum(1), starts) / (3 * natoms[idx]))
+            out.loc[idx, "forces_max_error"] = np.maximum.reduceat(np.linalg.norm(dforce, axis=1), starts)
+    out.to_pickle(filename)
+    error = (out["energy_predicted"] - out["energy_corrected"]) / natoms
+    print(f"wrote {len(out)} structures to {filename}, energy rmse {np.sqrt(np.mean(error ** 2)):.5f} eV/atom")
+
 # --- export ---
 
 def export(checkpoint_file, filename):
-    checkpoint = torch.load(checkpoint_file, map_location="cpu", weights_only=False)
-    p = Potential(**checkpoint["potential"], device=torch.device("cpu"))
-    _, layouts = build_energy(p)
-    with torch.no_grad():
-        for w, saved in zip(p.params.values(), checkpoint["model"].values()):
-            w.copy_(saved)
+    p, _, layouts = load(checkpoint_file, torch.device("cpu"))
     # the format has no central element axis, so it would read a wrong model
     if p.central_rank > 1 or p.chemistry == "Zinl":
         raise SystemExit(f"radial={p.radial!r} chemistry={p.chemistry!r} "
@@ -1227,6 +1275,41 @@ def export(checkpoint_file, filename):
             for fn, w, column, n in polynomials:
                 f.write("     - " + dump({"mu0": el, **fn, "coeff": flat(
                     w[el, :, n, column] * w.shape[2] ** -0.5)}) + "\n")
+
+
+# ----------------------------------------------------------------------
+#   ASE calculator: from peacemaker import PeaceCalculator
+# ----------------------------------------------------------------------
+
+class PeaceCalculator(Calculator):
+    implemented_properties = ["energy", "energies", "free_energy", "forces", "stress"]
+
+    def __init__(self, checkpoint_file, device="cpu", **kwargs):
+        super().__init__(**kwargs)
+        self.p, self.energy, _ = load(checkpoint_file, torch.device(device))
+
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        i, j, d = neighbor_list("ijD", self.atoms, self.p.rcut)
+        mu = [self.p.element_map[s] for s in self.atoms.get_chemical_symbols()]
+        device = self.p.device
+        batch = {
+            "bond_vector": torch.tensor(d, device=device),
+            "ind_i": torch.tensor(i, device=device),
+            "ind_j": torch.tensor(j, device=device),
+            "atomic_mu_i": torch.tensor(mu, device=device),
+            "map_atoms_to_structure": torch.zeros(len(mu), dtype=torch.int64, device=device),
+            "n_struct_total": 1,
+        }
+        energy, forces, energies, grad = energy_forces(self.energy, batch, gradients=True)
+        self.results = {
+            "energy": energy.item(),
+            "free_energy": energy.item(),
+            "energies": energies[:, 0].detach().cpu().numpy(),
+            "forces": forces.detach().cpu().numpy(),
+        }
+        if self.atoms.cell.rank == 3:
+            self.results["stress"] = full_3x3_to_voigt_6_stress(d.T @ grad.detach().cpu().numpy() / self.atoms.get_volume())
 
 
 if __name__ == "__main__":
