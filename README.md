@@ -11,6 +11,6 @@ Install by recursively copying MC/ into the src/ directory of a lammps release f
 
 No special options are needed for compilation besides yes-MC or -DPKG_MC=yes for cmake.
 
-Documentation is in progress. The original paper version is in the "paper" branch.
+Documentation is in progress in doc/src/fix_umc.rst. The original code from the paper is in the "paper" branch.
 
 Two examples are provided in example/
