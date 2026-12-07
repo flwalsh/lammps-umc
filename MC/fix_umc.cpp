@@ -76,7 +76,7 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
   nrealtypes = -1;
   tgc = -1;
   tsgc = -1;
-  ntrialsmax = 0;   // 0 = run to the step budget, ramp on the expected trial count
+  ntrialsmax = 0;
   zswap = 0.0;
   bridgetype = -1;
   memory->create(mu, atom->ntypes+1, "umc:mu"); // +1 b/c 1-indexed
@@ -88,7 +88,8 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
 
   fictbit = 0;
 
-  groupname = utils::strdup(arg[1]); // fix group (igroup, groupbit) = real atoms
+  groupname = utils::strdup(arg[1]);
+  
   // create move group for particles with velocities
   group->assign(fmt::format("MC_move union {}",groupname));
   int imovegroup = group->find("MC_move");
@@ -111,20 +112,16 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
   options(narg - 6, &arg[6]);
   if ((pgc > 0. || psgc > 0.) && !atom->tag_enable) error->all(FLERR, "Fix UMC requires atom IDs for GC/SGC moves");
 
-  // box_change gates reset_box comm setup and neighbor bins in Verlet and reneighbor
-  // without it accepted box moves leave bins and comm cutoffs pinned to the original box
-  if (piso > 0. || paniso > 0.) box_change |= Fix::BOX_CHANGE_SIZE;   // iso/aniso resize x,y,z
-  if (pzcap > 0.) box_change |= Fix::BOX_CHANGE_Z;                    // zcap stretches z only
+  if (piso > 0. || paniso > 0.) box_change |= Fix::BOX_CHANGE_SIZE; // iso/aniso resize x,y,z
+  if (pzcap > 0.) box_change |= Fix::BOX_CHANGE_Z; // zcap resizes z only
 
-  // global array rows are real species
-  // cols 1-2 back MC_N<i>/MC_mu<i> from typecount/mu
-  // cols 3-6 expose stored PE virial and real count for MC_U/MC_P/MC_Pz without mid-burst computes
+  // global array, with one row per species
+  // MC_N[i], MC_mu[i], MC_U, virial, real count
   array_flag = 1;
   size_array_rows = nrealtypes;
   size_array_cols = 6;
   extarray = 0;
 
-  // validate pre-compute inputs first so bad commands leave compute IDs reusable
   if (tgc > 0 || tsgc > 0) {
     PairHybridScaled *hybrid = dynamic_cast<PairHybridScaled *>(force->pair);
     if (!hybrid) error->all(FLERR,"pair_style hybrid/scaled required for gradual gc/sgc");
@@ -137,7 +134,7 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
   if (fictgroupname && strcmp(groupname,"all") == 0)
     error->all(FLERR, "UMC fix group cannot be 'all' with fictitious particles.");
 
-  // create computes for real group (fix group) before any dependent computes
+  // create computes for real group (fix group)
   c_keatom = modify->add_compute("keatom all ke/atom");
   c_kereal = modify->add_compute(fmt::format("kereal {} reduce sum c_keatom",groupname));
 
@@ -162,7 +159,7 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
     input->one(fmt::format("atom_modify first {}",groupname));
     input->one(fmt::format("neigh_modify include {}",groupname));
     
-    // also exclude fict-fict interactions when calculating fictitious energies
+    // also exclude fict-fict interactions for calculating fictitious energies
     input->one(fmt::format("neigh_modify exclude group {} {}",fictgroupname,fictgroupname));
   }
   if (cap) {
@@ -188,7 +185,6 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
   for (int itype=0; itype<=nrealtypes; itype++) {
     typecountlocal[itype] = 0;
   }
-  // count real diagonal and optional fict tier from typegrid bounds so other initial types are bridges
   int fictlo = (tgc > -1) ? typegrid[0][1] : 0;
   int ficthi = (tgc > -1) ? typegrid[0][nrealtypes] : -1;
   int itype;
@@ -214,14 +210,13 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
   random_equal = new RanPark(lmp, seed);
   random_unequal = new RanPark(lmp, seed+comm->me);
 
-  pereal_stored = virial_stored = virialz_stored = 0.0;   // real values land in setup()
+  pereal_stored = virial_stored = virialz_stored = 0.0;
 
   nmax_stored = 0;
   atom_swap_nmax = 0;
   
   laststep = update->ntimestep;
 
-  // set comm size needed by this Fix
   if (atom->q_flag) error->all(FLERR, "Charge not yet supported by UMC.");
   if (atom->q_flag) comm_forward = 2;
   else comm_forward = 1;
@@ -256,7 +251,7 @@ FixUMC::~FixUMC()
   modify->delete_compute("patom");
   modify->delete_compute("preal");
   
-  // undo fict-tier neighbor settings without input commands because teardown may already be underway
+  // undo fict-tier neighbor settings
   if (fictgroupname) {
     if (neighbor) {
       neighbor->includegroup = 0;
@@ -268,7 +263,6 @@ FixUMC::~FixUMC()
     }
   }
 
-  // null-safe cleanup and rank-0-only file handles
   delete[] groupname;
   delete[] fictgroupname;
   delete[] pair_style_name;
@@ -282,9 +276,6 @@ FixUMC::~FixUMC()
   if (revtest_fp) fclose(revtest_fp);
 }
 
-/* ----------------------------------------------------------------------
-   parse optional parameters at end of input line
-------------------------------------------------------------------------- */
 void FixUMC::options(int narg, char **arg)
 {
   if (narg < 0) error->all(FLERR, "Illegal fix UMC command");
@@ -309,7 +300,6 @@ void FixUMC::options(int narg, char **arg)
       iarg += 2;
     }
     else if (strcmp(arg[iarg], "mu") == 0) {
-      // mu <mu1> ... <mun> one value or NULL per real species with list length defining nrealtypes
       if (nrealtypes != -1) error->all(FLERR, "mu given twice in fix_umc");
       int n = 0;
       while (iarg + 1 + n < narg &&
@@ -328,8 +318,6 @@ void FixUMC::options(int narg, char **arg)
       iarg += nrealtypes + 1;
     }
     else if (strcmp(arg[iarg], "muend") == 0) {
-      // muend <e1> ... <en> one per real species with NULL meaning no ramp
-      // scan like mu so keyword order stays free
       int n = 0;
       while (iarg + 1 + n < narg &&
              (strcmp(arg[iarg+1+n],"NULL") == 0 || utils::is_double(arg[iarg+1+n]))) n++;
@@ -340,7 +328,6 @@ void FixUMC::options(int narg, char **arg)
       iarg += n + 1;
     }
     else if (strcmp(arg[iarg], "trials") == 0) {
-      // trials <N> end after exactly N trials and ramp mu over those N so paired legs see identical mu(k)
       if (iarg + 2 > narg) error->all(FLERR, "Illegal trials in fix_umc");
       ntrialsmax = utils::inumeric(FLERR, arg[iarg+1], false, lmp);
       if (ntrialsmax <= 0) error->all(FLERR, "Illegal trials count in fix_umc");
@@ -439,20 +426,14 @@ void FixUMC::options(int narg, char **arg)
     }
   }
 
-  if (nrealtypes == -1) nrealtypes = atom->ntypes;   // no mu: no swap moves, every type is a species
+  if (nrealtypes == -1) nrealtypes = atom->ntypes;
 
-  // capture ramp anchors once here since init runs per run
-  // species without muend use mu0 and NULL species stay NaN
   for (int itype = 0; itype <= atom->ntypes; itype++) {
     mu0[itype] = mu[itype];
     if (std::isnan(muend[itype])) muend[itype] = mu[itype];
   }
 
 
-  // compact species-pair type grid with species 0 as NULL and 1..nrealtypes as real
-  // LAMMPS types encode ordered pairs across the two hybrid/scaled sub-styles
-  // layout is real diagonal optional fict tier optional sgc off-diagonals with no i->0 delete tier
-  // built after option parsing so gc/sgc can appear on either side of mu
   {
     int n = nrealtypes;
     memory->create(typegrid, n+1, n+1, "hmc:typegrid");
@@ -460,11 +441,8 @@ void FixUMC::options(int narg, char **arg)
       for (int b = 0; b <= n; b++) typegrid[a][b] = 0;
 
     int t = 0;
-    // real home diagonal (i->i): data-file types 1..nrealtypes (lambda-invariant)
     for (int i = 1; i <= n; i++) typegrid[i][i] = ++t;
-    // fict (0->j): insertion reservoir tier (gc)
     if (tgc > -1) for (int j = 1; j <= n; j++) typegrid[0][j] = ++t;
-    // sgc off-diagonal i->j i!=j for gradual morph bridges only
     if (tsgc > 0)
       for (int i = 1; i <= n; i++)
         for (int j = 1; j <= n; j++)
@@ -474,7 +452,6 @@ void FixUMC::options(int narg, char **arg)
       error->all(FLERR, "fix_umc type grid size {} != ntypes {} (nreal {} from mu, tiers: real{}{})",
                  t, atom->ntypes, n, tgc > -1 ? " fict" : "", tsgc > 0 ? " sgc" : "");
 
-    // log the grid in type order with a startup-only inverse scan
     if (comm->me == 0) {
       utils::logmesg(lmp, "UMC type grid (nreal={}, ntypes={}): ", n, atom->ntypes);
       for (int tt = 1; tt <= atom->ntypes; tt++)
@@ -483,7 +460,6 @@ void FixUMC::options(int narg, char **arg)
             if (typegrid[a][b] == tt) utils::logmesg(lmp, "{}=({}->{}) ", tt, a, b);
       utils::logmesg(lmp, "\n");
     }
-    // no pair_coeff none plumbing because every grid cell has a non-NULL species in at least one sub-style
   }
 
   if ((tgc > 0 || tsgc > 0) && !pair_style_name)
@@ -491,7 +467,6 @@ void FixUMC::options(int narg, char **arg)
       
   if ((pgc > 0. || psgc > 0. || phop > 0. ) && nswaptypes == 0) error->all(FLERR, "Illegal gcmc in fix_umc; mu must be defined");
 
-  // sgc redraws newtype until it differs from oldtype so one swappable species is a config error
   if (psgc > 0. && nswaptypes < 2)
     error->all(FLERR, "fix UMC sgc requires at least two species with a mu value");
  
@@ -532,7 +507,6 @@ void FixUMC::init()
   dtf = 0.5 * update->dt * force->ftm2v;
 
   if (tgc > 0 || tsgc > 0) {
-    // re-resolve lambda every run because variable deletion can shift indices
     lambda_var = input->variable->find("lambda");
     if (lambda_var < 0)
       error->all(FLERR, "Variable lambda must exist for gradual gc/sgc in fix UMC");
@@ -588,17 +562,14 @@ void FixUMC::setup(int flag)
   i_MC_V = input->variable->find("MC_V");
   input->variable->internal_set(i_MC_V,volume);
   
-  // create MC_A once because vector-style redefinition can leave dangling Variable data
   if (input->variable->find("MC_A") < 0)
     input->one(fmt::format("variable MC_A vector f_{}",id));
 
-  // per-species N and mu are equal-style so each print substitution sees the current instant-trial state
   for (int itype = 1; itype <= nrealtypes; itype++) {
     input->one(fmt::format("variable MC_N{} equal f_{}[{}][1]",itype,id,itype));
     input->one(fmt::format("variable MC_mu{} equal f_{}[{}][2]",itype,id,itype));
   }
 
-  // MC_U MC_P and MC_Pz read stored PE and virial because instant moves may not have a valid per-atom virial
   input->one(fmt::format("variable MC_U equal f_{}[1][3]",id));
 
   input->one(fmt::format("variable MC_P equal -f_{}[1][4]/(3*v_MC_V)+f_{}[1][6]/(v_MC_V)*{}",id,id,force->nktv2p/beta));
@@ -607,7 +578,6 @@ void FixUMC::setup(int flag)
 
   // setup dumping
   if (mcdumpid) {
-    // clear before re-searching because dumps can be deleted or redefined between setup calls
     imcdump = -1;
     for (int idump=0; idump<output->ndump; idump++) {
       if (strcmp(mcdumpid,output->dump[idump]->id) == 0) {
@@ -619,19 +589,15 @@ void FixUMC::setup(int flag)
     if (comm->me == 0) utils::logmesg(lmp,"dump[{}] = {}, ndump = {}\n",imcdump,output->dump[imcdump]->id,output->ndump);
   }
 
-  // re-anchor to this run so a previous trials timeout cannot leave laststep past the next run start
   laststep = update->ntimestep;
   trial = 0;
   reverse = 0;
 
-  // fresh ramp for this run block: the anchor is mu0, captured once in options()
   ntrialsdone = 0;
   for (int itype = 1; itype <= nrealtypes; itype++) mu[itype] = mu0[itype];
 
-  // with trials the first trial is mu0 and the Nth is muend
-  // otherwise use the expected trial count from the step budget
   if (ntrialsmax > 1) mustep = 1. / (double) (ntrialsmax - 1);
-  else if (update->endstep > update->beginstep)   // else `run 0`: inf would make every mu NaN
+  else if (update->endstep > update->beginstep)
     mustep = (pc*tc + psgc*(tsgc > 0 ? tsgc : 0) + pgc*(tgc > 0 ? tgc : 0))
              / (double) (update->endstep - update->beginstep);
   else mustep = 0.;
@@ -641,16 +607,11 @@ void FixUMC::setup(int flag)
   store_atom();
 }
 
-/* ----------------------------------------------------------------------
-   latch mu for the trial being armed
-   once per trial not per timestep
-   selection bias density ratio and e_diff all read one value
-   species with muend == mu0 and NULL species need no special case
-------------------------------------------------------------------------- */
+// for sweeping mu -- might delete this functionality
 void FixUMC::update_mu()
 {
   double f = ntrialsdone * mustep;
-  if (f > 1.) f = 1.;   // only reachable without `trials`, where mustep is an estimate
+  if (f > 1.) f = 1.;
 
   for (int itype = 1; itype <= nrealtypes; itype++)
     mu[itype] = mu0[itype] + f * (muend[itype] - mu0[itype]);
@@ -658,15 +619,10 @@ void FixUMC::update_mu()
   ntrialsdone++;
 }
 
-/* ----------------------------------------------------------------------
-   trials was given but the run ended first
-   refuse legs where the ramp never reached muend
-------------------------------------------------------------------------- */
 void FixUMC::post_run()
 {
   if (ntrialsmax == 0) return;
 
-  // force_timeout() zeroes the timer for good, so without this every later run exits at once
   timer->reset_timeout();
 
   if (ntrialsdone < ntrialsmax)
@@ -674,8 +630,7 @@ void FixUMC::post_run()
                ntrialsdone, ntrialsmax);
 }
 
-/* ----------------------------------------------------------------------
-------------------------------------------------------------------------- */
+// workaround to avoid friend classing but requires pair_style
 void FixUMC::set_hybrid_lambda(double new_lambda)
 {
   constexpr double eps = 1.0e-12;
@@ -683,7 +638,6 @@ void FixUMC::set_hybrid_lambda(double new_lambda)
   if (new_lambda < -eps || new_lambda > 1.0 + eps)
     error->all(FLERR, "Fix UMC lambda must be between 0 and 1");
 
-  // read current lambda before early-out so caller assumptions cannot desync variable and pair style
   double old_lambda = input->variable->compute_equal(lambda_var);
 
   if (fabs(old_lambda) < eps) old_lambda = 0.0;
@@ -699,7 +653,6 @@ void FixUMC::set_hybrid_lambda(double new_lambda)
     force->pair->modify_params(5,args2);
   }
 
-  // Synchronize the endpoint compute flags even when lambda is already zero.
   if (new_lambda == old_lambda) return;
 
   input->variable->internal_set(lambda_var, new_lambda);
@@ -711,15 +664,11 @@ void FixUMC::initial_integrate(int /*vflag*/)
 {
   bigint step = update->ntimestep;
 
-  // The MC dump fires on accepted trajectories, not its own timestep schedule.
-  // Park it after the run on every step because Output reschedules after a write.
   if (imcdump > -1) output->next_dump[imcdump] = update->laststep + 1;
 
   // time for a new move with tmax the longest newly armed move
   if (step == laststep + 1) {
     if (ntrialsmax > 0 && ntrialsdone >= ntrialsmax) {
-      // trial budget spent and no move active
-      // stop before arming another move or advancing stale lambda
       timer->force_timeout();
       trial = 0;
       laststep = update->laststep + 1;
@@ -740,13 +689,11 @@ void FixUMC::initial_integrate(int /*vflag*/)
         laststep = step + tgc - 1;
       }
     } else if (update->laststep - step + 1 < tmax) {
-      // fill the run tail with shortened NVE trials so gradual moves cannot strand atoms past the final timestep
       trial = 0;
       laststep = step + tc - 1;
       if (laststep > update->laststep) laststep = update->laststep;
       nmd_trials++;
 
-      // these are trials too, and they never reach the selection loop, so re-arm mu here as well
       update_mu();
     } else {
     reverse = 0;
@@ -756,8 +703,6 @@ void FixUMC::initial_integrate(int /*vflag*/)
     double pnow = pxycap + pzcap + piso + paniso + psgc + phop;
     
     while (p < pnow) {
-      // end the burst on trial N exactly
-      // breaking would reuse p below and arm an extra NVE trial outside update_mu
       if (ntrialsmax > 0 && ntrialsdone >= ntrialsmax) {
         timer->force_timeout();
         trial = 0;
@@ -765,8 +710,6 @@ void FixUMC::initial_integrate(int /*vflag*/)
         return;
       }
 
-      // latch mu at trial start with one loop iteration equal to one trial of any kind
-      // gradual moves keep that value for the whole ramp and acceptance
       update_mu();
 
       p = random_equal->uniform();
@@ -791,16 +734,14 @@ void FixUMC::initial_integrate(int /*vflag*/)
         }
       }
       else if (p < (pthresh += phop) ) {
-        // hop moves removed pending rework of their type conventions (see git history)
         error->all(FLERR, "hop moves are currently disabled in fix UMC");
       }
 
-      if (p < pnow) print();   // an instant move is a completed trial; end_of_step logs the rest
+      if (p < pnow) print();
 
       if (step == update->laststep) break; // exit while loop if SGCMC run 0
     }
       
-    // select the remaining NVE/GC band directly from pnow because pthresh depends on the instant-move branch
     if (trial == 2) {
       laststep = step + tsgc-1;
     }
@@ -827,7 +768,6 @@ void FixUMC::initial_integrate(int /*vflag*/)
     c_peatom->addstep(laststep);
   }
 
-  // update lambda from trial position not accumulated increments so long ramps land exactly at 0 or 1
   if (trial != 0) {
     bigint tramp = (trial == 2) ? tsgc : tgc;
     double g = (double) (step - laststep + tramp) / (double) tramp;
@@ -905,21 +845,16 @@ void FixUMC::final_integrate()
     }
   }
 
-  // revtest per-step switching-trajectory log with scheduled PE and on-demand collective KE
   if (revtest && trial != 0) {
-    recompute_peatom(VIRIAL_ATOM);   // fresh per-atom PE this step; Verlet's eflag isn't set here
+    recompute_peatom(VIRIAL_ATOM); // since eflag not set
     c_keatom->compute_peratom();
     double lambda  = input->variable->compute_equal(lambda_var);
     double pereal  = c_pereal->compute_scalar();
     double kereal  = c_kereal->compute_scalar();
-    // Omega is the acceptance-exponent quantity
-    // g is reactant-to-product progress rather than raw lambda because deletion ramps downward
     double mu_old  = (oldtype <= nrealtypes) ? mu[oldtype] : 0.0;
     double mu_new  = (newtype <= nrealtypes) ? mu[newtype] : 0.0;
-    double g = (trial == -1) ? 1.0 - lambda : lambda;   // 0 at reactant, 1 at product
+    double g = (trial == -1) ? 1.0 - lambda : lambda;
 
-    // same ideal-gas density factor as end_of_step
-    // keep typecount[0] volume and lambda3 cases in step with acceptance logic below
     double volume;
     if (cap) volume = domain->xprd * domain->yprd * (zcaphi - zcaplo);
     else volume = domain->xprd * domain->yprd * domain->zprd;
@@ -991,7 +926,6 @@ void FixUMC::initiate_velocities()
   int *mask = atom->mask;
   int nlocal = atom->nlocal;
 
-  // revtest reverse leg flips forward velocities without resampling so velocity-Verlet retraces
   if (revtest && reverse) {
     if (comm->me == 0) utils::logmesg(lmp,"reversing velocities for revtest\n");
     for (int i = 0; i < nlocal; i++)
@@ -1001,7 +935,6 @@ void FixUMC::initiate_velocities()
 
   for (int i = 0; i < nlocal; i++) {
     if (mask[i] & movebit) {
-      // sample each move-group atom at its own type mass to match initial_integrate
       sigma = sqrt( beta_md * mass[type[i]] * force->mvv2e);
       v[i][0] = random_unequal->gaussian() / sigma;
       v[i][1] = random_unequal->gaussian() / sigma;
@@ -1064,7 +997,6 @@ void FixUMC::trial_xycap()
   double xshift = random_equal->gaussian() * xycapmax;
   double yshift = random_equal->gaussian() * xycapmax;
 
-  // shift upper cap rigidly in x/y with sign selecting proposal or rejection undo
   auto shift = [&](double sign) {
     for (int i=0; i<atom->nlocal; i++) {
       if (atom->mask[i] & group->bitmask[icaphigroup]) {
@@ -1120,7 +1052,6 @@ void FixUMC::trial_zcap()
     return;
   }
 
-  // stretch zcap slab by sign*zshift while shifting the upper cap rigidly
   auto shift = [&](double sign) {
     double dz = sign * zshift;
     domain->boxhi[2] += dz;
@@ -1137,8 +1068,6 @@ void FixUMC::trial_zcap()
     }
     zcaphi += dz;
 
-    // box bounds and scaled atoms changed so owners and neighbor bins are stale
-    // also picks up reset_box comm setup and setup_bins via box_change
     reneighbor();
     recompute_peatom(0);
   };
@@ -1149,7 +1078,6 @@ void FixUMC::trial_zcap()
 
   double pe_diff = c_pereal->compute_scalar() - pereal_stored;
 
-  // scaled real atoms only since fict atoms are uniform-normalized and cap atoms are shifted rigidly
   bigint nreal = 0;
   for (int itype = 1; itype <= nrealtypes; itype++) nreal += typecount[itype];
   double volume = domain->xprd * domain->yprd * (zcaphi - zcaplo);
@@ -1177,7 +1105,6 @@ void FixUMC::trial_zcap()
 }
 
 
-// isotropic (axis = -1) or single-axis (axis = 0,1,2) box-length trial move
 void FixUMC::trial_box(int axis)
 {
   const int iso = (axis < 0);
@@ -1190,7 +1117,6 @@ void FixUMC::trial_box(int axis)
 
   if (comm->me == 0) utils::logmesg(lmp,"{} box MC: axis = {}, storing volume = {}, pereal = {}\n",name,axis,volume_stored,pereal_stored);
 
-  // proposal: iso = uniform strain on all lengths, aniso = uniform length change
   double delta = (random_equal->uniform() - 0.5) * 2 * (iso ? isomax : anisomax);
   double dl[3] = {0., 0., 0.};
   if (iso) {
@@ -1201,17 +1127,14 @@ void FixUMC::trial_box(int axis)
   }
   else dl[axis] = delta;
 
-  // reject unsupported boxes before mutating state because they cannot be binned or minimum-imaged safely
   for (int d = 0; d < 3; d++) {
     if (domain->boxhi[d] + dl[d] - domain->boxlo[d] <= neighbor->cutneighmax) {
       if (comm->me == 0)
-        utils::logmesg(lmp,"{} box trial rejected: edge {} would fall below the neighbor cutoff ({}/{})\n",
-                       name,d,naccepts,ntrials);
+        utils::logmesg(lmp,"{} box trial rejected: {} < cutoff ({}/{})\n",name,d,naccepts,ntrials);
       return;
     }
   }
 
-  // shift boxhi by sign*dl and remap move-group atoms via old fractional coordinates
   auto resize = [&](double sign) {
     double boxlo[3], h_inv[6];
     for (int d = 0; d < 3; d++) boxlo[d] = domain->boxlo[d];
@@ -1240,7 +1163,6 @@ void FixUMC::trial_box(int axis)
 
   if (comm->me == 0) utils::logmesg(lmp,"pe_diff = {:.3f}\n",pe_diff);
 
-  // scaled real atoms only since fict atoms are uniform-normalized and cap atoms are shifted rigidly
   bigint nreal = 0;
   for (int itype = 1; itype <= nrealtypes; itype++) nreal += typecount[itype];
   double volume = domain->xprd * domain->yprd * domain->zprd;
@@ -1248,8 +1170,6 @@ void FixUMC::trial_box(int axis)
   double volume_diff = volume - volume_stored;
   if (comm->me == 0) utils::logmesg(lmp,"delta = {}, V0 = {}, V' = {}, N = {}, volume_ratio = {}\n",delta,volume_stored,volume,nreal,volume_ratio);
 
-  // iso Hastings factor from uniform strain proposal density asymmetry
-  // additive aniso proposal is symmetric
   double hastings = iso ? pow(volume / volume_stored, 2./3.) : 1.;
 
   double pmove = hastings * volume_ratio
@@ -1296,7 +1216,6 @@ void FixUMC::trial_sgcmc()
   
   if (comm->me == 0) utils::logmesg(lmp,"SGCMC, oldtype = {} ({}), newtype = {} ({})\n",oldtype,typecount[oldtype],newtype,typecount[newtype]);
 
-  // pick swap atom from the energy-biased distribution then change idswap to proposed type
   bias_forward();
 
   comm->forward_comm(this);
@@ -1312,7 +1231,6 @@ void FixUMC::trial_sgcmc()
   double trial_ratio = trial_reverse / trial_forward;
   double density_ratio = lambda3[oldtype] / lambda3[newtype]; // (1/Lambda) / (1/Lambda)
 
-  // species-pick asymmetry from non-empty redraw is 1 unless this swap empties or repopulates a species
   int npresent = 0;
   for (int i = 0; i < nswaptypes; i++)
     if (typecount[swaptypes[i]] > 0) npresent++;
@@ -1376,7 +1294,7 @@ void FixUMC::initiate_deletion()
     oldtype = swaptypes[(int) (nswaptypes * random_equal->uniform())];
     noldtype = typecount[oldtype];
   }
-  newtype = typegrid[0][oldtype];   // real oldtype -> its (0->oldtype) fict type
+  newtype = typegrid[0][oldtype];
 
   if (comm->me == 0) utils::logmesg(lmp,"trial = {}, oldtype = {}, newtype = {}\n",trial,oldtype,newtype);
 
@@ -1405,8 +1323,7 @@ void FixUMC::initiate_insertion()
   int nlocal = atom->nlocal;
 
   if (revtest && reverse) {
-    // reverse of a forward deletion: re-insert the SAME atom (idswap), no re-biasing
-    int rtmp = oldtype; oldtype = newtype; newtype = rtmp;  // oldtype=fict, newtype=real
+    int rtmp = oldtype; oldtype = newtype; newtype = rtmp;
     if (comm->me == 0) utils::logmesg(lmp,"reverse insertion, idswap = {}, oldtype = {}, newtype = {}\n",idswap,oldtype,newtype);
     for (int i = 0; i < nlocal; i++)
       if (atom->tag[i] == idswap) { mask[i] |= groupbit; mask[i] &= ~fictbit; }  // back into real group, keeps fict type
@@ -1419,7 +1336,7 @@ void FixUMC::initiate_insertion()
 
   if (typecount[0] == 0) error->all(FLERR, "Fix UMC insertion requires a fictitious particle");
   newtype = swaptypes[(int) (nswaptypes * random_equal->uniform())];
-  oldtype = typegrid[0][newtype];   // real newtype -> its (0->newtype) fict type
+  oldtype = typegrid[0][newtype];
 
   if (comm->me == 0) utils::logmesg(lmp,"trial = {}, oldtype = {}, newtype = {}\n",trial,oldtype,newtype);
 
@@ -1441,7 +1358,6 @@ void FixUMC::initiate_insertion()
   recompute_peatom(0);
   bias_forward();
 
-  // reneighbor() may reorder and reallocate the per-atom arrays
   mask = atom->mask;
   type = atom->type;
   nlocal = atom->nlocal;
@@ -1464,7 +1380,7 @@ void FixUMC::initiate_sgcmc()
   if (revtest && reverse) {
     // reverse leg: reuse the previous move's idswap, swap species, no re-biasing
     int tmp = oldtype; oldtype = newtype; newtype = tmp;
-    bridgetype = typegrid[oldtype][newtype];   // (oldtype->newtype) sgc off-diagonal type
+    bridgetype = typegrid[oldtype][newtype];
     if (comm->me == 0)
       utils::logmesg(lmp,"reverse gradual SGCMC, oldtype = {}, newtype = {}, bridgetype = {}, idswap = {}\n",
                      oldtype,newtype,bridgetype,idswap);
@@ -1489,7 +1405,7 @@ void FixUMC::initiate_sgcmc()
     newtype = swaptypes[(int) (nswaptypes * random_equal->uniform())];
   }
 
-  bridgetype = typegrid[oldtype][newtype];   // (oldtype->newtype) sgc off-diagonal type
+  bridgetype = typegrid[oldtype][newtype];
 
   if (comm->me == 0)
     utils::logmesg(lmp,"gradual SGCMC, oldtype = {} ({}), newtype = {} ({}), bridgetype = {}\n",
@@ -1544,7 +1460,6 @@ void FixUMC::bias_forward() {
       plocal_sum += pi;
       plocal[i] = pi;
     }
-    // non-candidate: zero weight so the selection scan below can run condition-free
     else plocal[i] = 0.;
   }
 
@@ -1563,7 +1478,6 @@ void FixUMC::bias_forward() {
   // find particle with probability p
   double pmove = pglobal_sum * random_equal->uniform();
 
-  // if p points to this rank scan in weight-loop order with zero weights for non-candidates
   if ((pmove >= pbefore_sum) && (pmove < pbefore_sum + plocal_sum)) {
     for (int i = 0; i < atom->nlocal; i++) {
       pbefore_sum += plocal[i];
@@ -1592,8 +1506,6 @@ void FixUMC::bias_forward() {
   trial_forward = trial_forward_global;
   idswap = idswap_global;
 
-  // no atom selected means weights underflowed or overflowed and the scan never fired
-  // otherwise callers would transform nothing and accept/reject a silent no-op
   if (idswap < 0)
     error->all(FLERR, "fix UMC selection bias picked no atom (trial {}, oldtype {})", trial, oldtype);
   double zlocal = 0.0;
@@ -1608,17 +1520,15 @@ void FixUMC::bias_forward() {
   if (comm->me == 0) utils::logmesg(lmp,"trial_forward = {:.8f}/{:.8f} = {:.8f}, idswap = {}, zswap = {:.6f}\n",trial_forward*pglobal_sum,pglobal_sum,trial_forward,idswap,zswap);
 }
 
-// debug dump for fictitious-particle PE after bias_forward/reverse computes the corresponding per-atom energies
+// experimental/debugging - for dumping fictitious particles with their energies
 void FixUMC::dump_pefict()
 {
   int naccepts = ninsertion_accepts + ndeletion_accepts + nmd_accepts + nsgc_accepts +
     niso_accepts + naniso_accepts + nxycap_accepts + nzcap_accepts;
   if (imcdump < 0 || naccepts <= npefict_dumps) return;
-  // guard modulus because variable-driven dump frequency sets every_dump to 0
   int every = output->every_dump[imcdump];
   if (every <= 0 || naccepts % every || output->dump[imcdump]->igroup != 0) return;
 
-  // Direct write while bias_forward/reverse still holds the fictitious-particle energies.
   modify->clearstep_compute();
   output->dump[imcdump]->write();
   npefict_dumps = naccepts;
@@ -1674,7 +1584,6 @@ void FixUMC::bias_reverse() {
       plocal[i] = pi;
     }
 
-    // non-candidate: keep plocal defined so the idswap read below is safe
     else plocal[i] = 0.;
 
     // find p_i
@@ -1718,7 +1627,7 @@ void FixUMC::end_of_step()
 
   double density_ratio = 1.;
   double trial_ratio = 1.;
-  double species_ratio = 1.; // species-pick proposal ratio (1 unless a swap species is empty)
+  double species_ratio = 1.;
 
   if (trial != 0) {
     
@@ -1727,17 +1636,14 @@ void FixUMC::end_of_step()
     else volume = domain->xprd * domain->yprd * domain->zprd;
 
     // deletion/sgc redraw until non-empty while insertion picks over all swap types
-    // empty species affect acceptance on either side
     int npresent = 0;
     for (int i = 0; i < nswaptypes; i++)
       if (typecount[swaptypes[i]] > 0) npresent++;
    
     // deletion reverses as insertion
-    // loop over all local atoms because fict atoms can sit beyond nfirst
     if (trial == -1) {
       
       set_hybrid_lambda(1.0);
-      // deleted atom becomes fict and all fict atoms enter group for reverse insertion selection
       for (int i = 0; i < atom->nlocal; i++) {
         if (atom->tag[i] == idswap) atom->mask[i] |= fictbit;
         if (atom->mask[i] & fictbit) atom->mask[i] |= groupbit;
@@ -1818,11 +1724,8 @@ void FixUMC::end_of_step()
         }
       }
 
-      // report tracked counts directly to avoid two group->count scans per accepted insertion
-      // no longer an independent membership check
       if (comm->me == 0)
         utils::logmesg(lmp,"N[{}] = {}, fict = {}\n",newtype,typecount[newtype],typecount[0]);
-      // energies are current from the trajectory but accepted real type still needs reneighboring
     }
     else if (trial == 2) {
       nsgc_accepts++;
@@ -1846,10 +1749,8 @@ void FixUMC::end_of_step()
     store_pe();
     store_atom();
 
-    // Arm the MC dump for this step; Verlet calls output->write() after end_of_step.
     int naccepts = ninsertion_accepts + ndeletion_accepts + nmd_accepts + nsgc_accepts +
       niso_accepts + naniso_accepts + nxycap_accepts + nzcap_accepts;
-    // every_dump <= 0 for a variable-driven frequency would divide by zero
     int every = (imcdump > -1) ? output->every_dump[imcdump] : 0;
     if (every > 0 && naccepts % every == 0) {
       bigint t = update->ntimestep;
@@ -1884,7 +1785,6 @@ void FixUMC::reneighbor() {
   }
   if (domain->triclinic) domain->x2lamda(atom->nlocal);
   domain->pbc();
-  // mirror Verlet reneighbor block for enabled box moves so bins and comm cutoffs update
   if (domain->box_change) {
     domain->reset_box();
     comm->setup();
@@ -1942,8 +1842,6 @@ void FixUMC::recompute_peatom(int vflag)
 
   c_peatom->compute_peratom();
 
-  // capture virial only when tallied because compute stress/atom is only valid then
-  // MC_P and MC_Pz reuse it across instant-move bursts
   if (vflag) {
     c_preal->compute_vector();
     virial_stored  = c_preal->vector[0] + c_preal->vector[1] + c_preal->vector[2];
@@ -1952,7 +1850,7 @@ void FixUMC::recompute_peatom(int vflag)
 }
 
 /* ----------------------------------------------------------------------
-  return acceptance ratio
+  return acceptance statistics
 ------------------------------------------------------------------------- */
 
 double FixUMC::compute_vector(int j)
@@ -1968,23 +1866,15 @@ double FixUMC::compute_vector(int j)
   return 0.0;
 }
 
-/* ----------------------------------------------------------------------
-  per-species state
-  row i = real species i+1 col 0 = N col 1 = mu
-  read live on every variable evaluation through MC_N<i>/MC_mu<i>
-  mu is the value latched for the current trial
-  NULL species report mu as NaN
-------------------------------------------------------------------------- */
-
 double FixUMC::compute_array(int i, int j)
 {
-  if (!typecount) return 0.0;   // the array exists from the ctor, typecount only from init()
+  if (!typecount) return 0.0;
   if (j == 0) return (double) typecount[i+1];
   if (j == 1) return mu[i+1];
   if (j == 2) return pereal_stored;
-  if (j == 3) return virial_stored;   // trace, for MC_P
-  if (j == 4) return virialz_stored;  // zz, for MC_Pz
-  if (j == 5) {                       // real atoms, the ideal-gas term of MC_P/MC_Pz
+  if (j == 3) return virial_stored;
+  if (j == 4) return virialz_stored;
+  if (j == 5) {
     bigint n = 0;
     for (int itype = 1; itype <= nrealtypes; itype++) n += typecount[itype];
     return (double) n;
@@ -1992,13 +1882,8 @@ double FixUMC::compute_array(int i, int j)
   return 0.0;
 }
 
-/* ----------------------------------------------------------------------
-   memory usage of local atom-based arrays
-------------------------------------------------------------------------- */
-
 double FixUMC::memory_usage()
 {
-  // plocal selection weights plus stored rollback configuration
   double bytes = (double) atom_swap_nmax * sizeof(double);
   bytes += (double) nmax_stored * (3*sizeof(double) + 2*sizeof(int) + sizeof(tagint) + sizeof(imageint));
   return bytes;

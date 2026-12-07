@@ -74,19 +74,19 @@ class FixUMC : public Fix {
   int nrealtypes;
   int nswaptypes;
   int *swaptypes;
-  int **typegrid;   // typegrid[s1][s2] = the LAMMPS type encoding species pair (s1->s2), 0 = absent
+  int **typegrid;
   int bridgetype;
   bigint *typecount;
   double *mu, *lambda3;
-  double *mu0;        // the mu list as parsed -- the ramp anchor, captured once in options()
-  double *muend;      // per-species ramp endpoint, NAN = no ramp for that species
-  double mustep;      // fraction of mu0 -> muend traversed per trial
-  int ntrialsmax;     // `trials` keyword: stop the run here, 0 = run to the step budget
-  bigint ntrialsdone; // trials this run; ntrialsdone*mustep is the fraction reached
-  void update_mu();   // latch mu[] for the trial being armed; once per trial
+  double *mu0;
+  double *muend;
+  double mustep;
+  int ntrialsmax;
+  bigint ntrialsdone;
+  void update_mu();
 
   int tc, tgc, tsgc;
-  bigint tmax;      // longest a newly armed move of any type can run; set at the end of options()
+  bigint tmax;
   double pc, pgc, psgc, phop, piso, paniso, pxycap, pzcap;
   double isomax, anisomax, xycapmax, zcapmax;
   double press;
@@ -100,8 +100,8 @@ class FixUMC : public Fix {
   double beta, beta_insert, beta_delete, beta_md, beta_sg;
 
   double pereal_stored;
-  double virial_stored;    // trace of the real-group virial, captured when it is tallied
-  double virialz_stored;   // its zz component
+  double virial_stored;
+  double virialz_stored;
   double kereal_stored;
   class RanPark *random_equal;
   class RanPark *random_unequal;
