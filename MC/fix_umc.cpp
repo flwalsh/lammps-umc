@@ -27,7 +27,6 @@
 #include "compute.h"
 #include "domain.h"
 #include "error.h"
-#include "fix.h"
 #include "force.h"
 #include "group.h"
 #include "memory.h"
@@ -39,8 +38,6 @@
 #include "timer.h"
 #include "update.h"
 
-#include <cctype>
-#include <cfloat>
 #include <cmath>
 #include <cstring>
 
@@ -77,7 +74,6 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
   tgc = -1;
   tsgc = -1;
   ntrialsmax = 0;
-  zswap = 0.0;
   bridgetype = -1;
   memory->create(mu, atom->ntypes+1, "umc:mu"); // +1 b/c 1-indexed
   memory->create(mu0, atom->ntypes+1, "umc:mu0");
@@ -106,7 +102,6 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
   beta = 1.0 / (force->boltz * temperature);
   beta_insert = beta;
   beta_delete = beta;
-  beta_md = beta;
   beta_sg = 0;
 
   options(narg - 6, &arg[6]);
@@ -125,11 +120,6 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
   if (tgc > 0 || tsgc > 0) {
     PairHybridScaled *hybrid = dynamic_cast<PairHybridScaled *>(force->pair);
     if (!hybrid) error->all(FLERR,"pair_style hybrid/scaled required for gradual gc/sgc");
-    lambda_var = input->variable->find("lambda");
-    if (lambda_var < 0)
-      error->all(FLERR, "Variable lambda must exist for gradual gc/sgc in fix UMC");
-    if (!input->variable->internalstyle(lambda_var))
-      error->all(FLERR, "Variable lambda must be internal-style for gradual gc/sgc in fix UMC");
   }
   if (fictgroupname && strcmp(groupname,"all") == 0)
     error->all(FLERR, "UMC fix group cannot be 'all' with fictitious particles.");
@@ -141,7 +131,7 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
   c_peatom = modify->add_compute("peatom all pe/atom");
   c_pereal = modify->add_compute(fmt::format("pereal {} reduce sum c_peatom",groupname));
 
-  c_patom  = modify->add_compute(fmt::format("patom {} stress/atom NULL pair",groupname));
+  modify->add_compute(fmt::format("patom {} stress/atom NULL pair",groupname));
   c_preal  = modify->add_compute(fmt::format("preal {} reduce sum c_patom[1] c_patom[2] c_patom[3]",groupname));
 
   // lots of extra initialization for gcmc
@@ -218,8 +208,7 @@ FixUMC::FixUMC(LAMMPS *lmp, int narg, char **arg) :
   laststep = update->ntimestep;
 
   if (atom->q_flag) error->all(FLERR, "Charge not yet supported by UMC.");
-  if (atom->q_flag) comm_forward = 2;
-  else comm_forward = 1;
+  comm_forward = 1;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -278,8 +267,6 @@ FixUMC::~FixUMC()
 
 void FixUMC::options(int narg, char **arg)
 {
-  if (narg < 0) error->all(FLERR, "Illegal fix UMC command");
-
   pgc = 0.; psgc = 0; phop = 0; pxycap = 0; pzcap = 0.; piso = 0; paniso = 0;
   nswaptypes = 0;
   
@@ -435,31 +422,33 @@ void FixUMC::options(int narg, char **arg)
 
 
   {
-    int n = nrealtypes;
-    memory->create(typegrid, n+1, n+1, "hmc:typegrid");
-    for (int a = 0; a <= n; a++)
-      for (int b = 0; b <= n; b++) typegrid[a][b] = 0;
+    memory->create(typegrid, nrealtypes+1, nrealtypes+1, "umc:typegrid");
+    for (int i = 0; i <= nrealtypes; i++)
+      for (int j = 0; j <= nrealtypes; j++) typegrid[i][j] = 0;
 
-    int t = 0;
-    for (int i = 1; i <= n; i++) typegrid[i][i] = ++t;
-    if (tgc > -1) for (int j = 1; j <= n; j++) typegrid[0][j] = ++t;
-    if (tsgc > 0)
-      for (int i = 1; i <= n; i++)
-        for (int j = 1; j <= n; j++)
-          if (i != j) typegrid[i][j] = ++t;
-
-    if (t != atom->ntypes)
-      error->all(FLERR, "fix_umc type grid size {} != ntypes {} (nreal {} from mu, tiers: real{}{})",
-                 t, atom->ntypes, n, tgc > -1 ? " fict" : "", tsgc > 0 ? " sgc" : "");
-
-    if (comm->me == 0) {
-      utils::logmesg(lmp, "UMC type grid (nreal={}, ntypes={}): ", n, atom->ntypes);
-      for (int tt = 1; tt <= atom->ntypes; tt++)
-        for (int a = 0; a <= n; a++)
-          for (int b = 0; b <= n; b++)
-            if (typegrid[a][b] == tt) utils::logmesg(lmp, "{}=({}->{}) ", tt, a, b);
-      utils::logmesg(lmp, "\n");
+    int itype = 0;
+    utils::logmesg(lmp, "UMC type grid (nreal={}, ntypes={}):", nrealtypes, atom->ntypes);
+    for (int i = 1; i <= nrealtypes; i++) {
+      typegrid[i][i] = ++itype;
+      utils::logmesg(lmp, " {}=({}->{})", itype, i, i);
     }
+    if (tgc > -1)
+      for (int j = 1; j <= nrealtypes; j++) {
+        typegrid[0][j] = ++itype;
+        utils::logmesg(lmp, " {}=(0->{})", itype, j);
+      }
+    if (tsgc > 0)
+      for (int i = 1; i <= nrealtypes; i++)
+        for (int j = 1; j <= nrealtypes; j++)
+          if (i != j) {
+            typegrid[i][j] = ++itype;
+            utils::logmesg(lmp, " {}=({}->{})", itype, i, j);
+          }
+    utils::logmesg(lmp, "\n");
+
+    if (itype != atom->ntypes)
+      error->all(FLERR, "fix_umc type grid size {} != ntypes {} (nreal {} from mu, tiers: real{}{})",
+                 itype, atom->ntypes, nrealtypes, tgc > -1 ? " fict" : "", tsgc > 0 ? " sgc" : "");
   }
 
   if ((tgc > 0 || tsgc > 0) && !pair_style_name)
@@ -558,9 +547,8 @@ void FixUMC::setup(int flag)
   double volume;
   if (cap == 1) volume = domain->xprd * domain->yprd * (zcaphi - zcaplo);
   else volume = domain->xprd * domain->yprd * domain->zprd;
-  input->one("variable MC_V internal 0.");
+  input->one(fmt::format("variable MC_V internal {}",volume));
   i_MC_V = input->variable->find("MC_V");
-  input->variable->internal_set(i_MC_V,volume);
   
   if (input->variable->find("MC_A") < 0)
     input->one(fmt::format("variable MC_A vector f_{}",id));
@@ -635,9 +623,6 @@ void FixUMC::set_hybrid_lambda(double new_lambda)
 {
   constexpr double eps = 1.0e-12;
 
-  if (new_lambda < -eps || new_lambda > 1.0 + eps)
-    error->all(FLERR, "Fix UMC lambda must be between 0 and 1");
-
   double old_lambda = input->variable->compute_equal(lambda_var);
 
   if (fabs(old_lambda) < eps) old_lambda = 0.0;
@@ -684,8 +669,7 @@ void FixUMC::initial_integrate(int /*vflag*/)
       } else {
         trial *= -1;
         if (trial == -1) initiate_deletion();
-        else if (trial == 1) initiate_insertion();
-        else error->all(FLERR,"trial != +/-1");
+        else initiate_insertion();
         laststep = step + tgc - 1;
       }
     } else if (update->laststep - step + 1 < tmax) {
@@ -753,8 +737,7 @@ void FixUMC::initial_integrate(int /*vflag*/)
       if (p < pnow + pc + pgc/2) trial = 1;
       else trial = -1;
       if (trial == -1) initiate_deletion();
-      else if (trial == 1) initiate_insertion();
-      else error->all(FLERR,"trial != +/-1");
+      else initiate_insertion();
       laststep = step + tgc-1;
     }
     else error->all(FLERR, "Move selection probability messed up");
@@ -935,7 +918,7 @@ void FixUMC::initiate_velocities()
 
   for (int i = 0; i < nlocal; i++) {
     if (mask[i] & movebit) {
-      sigma = sqrt( beta_md * mass[type[i]] * force->mvv2e);
+      sigma = sqrt( beta * mass[type[i]] * force->mvv2e);
       v[i][0] = random_unequal->gaussian() / sigma;
       v[i][1] = random_unequal->gaussian() / sigma;
       v[i][2] = random_unequal->gaussian() / sigma;
@@ -997,18 +980,14 @@ void FixUMC::trial_xycap()
   double xshift = random_equal->gaussian() * xycapmax;
   double yshift = random_equal->gaussian() * xycapmax;
 
-  auto shift = [&](double sign) {
-    for (int i=0; i<atom->nlocal; i++) {
-      if (atom->mask[i] & group->bitmask[icaphigroup]) {
-        atom->x[i][0] += sign * xshift;
-        atom->x[i][1] += sign * yshift;
-      }
+  for (int i=0; i<atom->nlocal; i++) {
+    if (atom->mask[i] & group->bitmask[icaphigroup]) {
+      atom->x[i][0] += xshift;
+      atom->x[i][1] += yshift;
     }
-    reneighbor();
-    recompute_peatom(0);
-  };
-
-  shift(1.);
+  }
+  reneighbor();
+  recompute_peatom(0);
 
   double pe_diff = c_pereal->compute_scalar() - pereal_stored;
 
@@ -1024,7 +1003,14 @@ void FixUMC::trial_xycap()
   else { // reject
     if (comm->me == 0) utils::logmesg(lmp,"xycap rejected ({}/{})\n",nxycap_accepts,nxycap_trials);
 
-    shift(-1.);
+    for (int i=0; i<atom->nlocal; i++) {
+      if (atom->mask[i] & group->bitmask[icaphigroup]) {
+        atom->x[i][0] -= xshift;
+        atom->x[i][1] -= yshift;
+      }
+    }
+    reneighbor();
+    recompute_peatom(0);
 
     domain->print_box("restored recalculated ");
    
@@ -1043,37 +1029,28 @@ void FixUMC::trial_zcap()
 
   if (comm->me == 0) utils::logmesg(lmp,"group hi = {}, lo = {}, shift = {}\n",zcaphi,zcaplo,zshift);
 
-  // reject out-of-support z proposals before touching the box because gaussian tails can invert the slab
-  if (zcaphi + zshift - zcaplo <= neighbor->cutneighmax ||
-      domain->boxhi[2] + zshift - domain->boxlo[2] <= neighbor->cutneighmax) {
-    if (comm->me == 0)
-      utils::logmesg(lmp,"zcap rejected: slab would fall below the neighbor cutoff ({}/{})\n",
-                     nzcap_accepts,nzcap_trials);
-    return;
+  domain->print_box("initial ");
+
+  domain->boxhi[2] += zshift;
+  domain->set_global_box();
+  domain->set_local_box();
+
+  double zfrac;
+
+  for (int i = 0; i < atom->nlocal; i++) {
+    if (atom->mask[i] & movebit) {
+      zfrac = (atom->x[i][2] - zcaplo) / (zcaphi - zcaplo);
+      atom->x[i][2] = zcaplo + zfrac * (zcaphi + zshift - zcaplo);
+    } else if (atom->mask[i] & group->bitmask[icaphigroup]) {
+      atom->x[i][2] += zshift;
+    }
   }
 
-  auto shift = [&](double sign) {
-    double dz = sign * zshift;
-    domain->boxhi[2] += dz;
-    domain->set_global_box();
-    domain->set_local_box();
+  zcaphi += zshift;
 
-    for (int i = 0; i < atom->nlocal; i++) {
-      if (atom->mask[i] & movebit) {
-        double zfrac = (atom->x[i][2] - zcaplo) / (zcaphi - zcaplo);
-        atom->x[i][2] = zcaplo + zfrac * (zcaphi + dz - zcaplo);
-      } else if (atom->mask[i] & group->bitmask[icaphigroup]) {
-        atom->x[i][2] += dz;
-      }
-    }
-    zcaphi += dz;
+  reneighbor();
+  recompute_peatom(0);
 
-    reneighbor();
-    recompute_peatom(0);
-  };
-
-  domain->print_box("initial ");
-  shift(1.);
   domain->print_box("recalculated ");
 
   double pe_diff = c_pereal->compute_scalar() - pereal_stored;
@@ -1095,15 +1072,30 @@ void FixUMC::trial_zcap()
     store_pe();
     store_atom();
   }
-  else { // reject: undo the shift
+  else { // reject
     if (comm->me == 0) utils::logmesg(lmp,"zcap rejected ({}/{})\n",nzcap_accepts,nzcap_trials);
 
-    shift(-1.);
+    domain->boxhi[2] -= zshift;
+    domain->set_global_box();
+    domain->set_local_box();
+
+    for (int i = 0; i < atom->nlocal; i++) {
+      if (atom->mask[i] & movebit) {
+        zfrac = (atom->x[i][2] - zcaplo) / (zcaphi - zcaplo);
+        atom->x[i][2] = zcaplo + zfrac * (zcaphi - zshift - zcaplo);
+      } else if (atom->mask[i] & group->bitmask[icaphigroup]) {
+        atom->x[i][2] -= zshift;
+      }
+    }
+
+    zcaphi -= zshift;
+
+    reneighbor();
+    recompute_peatom(0);
 
     domain->print_box("restored recalculated ");
   }
 }
-
 
 void FixUMC::trial_box(int axis)
 {
@@ -1127,34 +1119,23 @@ void FixUMC::trial_box(int axis)
   }
   else dl[axis] = delta;
 
-  for (int d = 0; d < 3; d++) {
-    if (domain->boxhi[d] + dl[d] - domain->boxlo[d] <= neighbor->cutneighmax) {
-      if (comm->me == 0)
-        utils::logmesg(lmp,"{} box trial rejected: {} < cutoff ({}/{})\n",name,d,naccepts,ntrials);
-      return;
+  domain->print_box("initial ");
+
+  double boxlo[3], h_inv[6];
+  for (int d = 0; d < 3; d++) boxlo[d] = domain->boxlo[d];
+  for (int i = 0; i < 6; i++) h_inv[i] = domain->h_inv[i];
+
+  for (int d = 0; d < 3; d++) domain->boxhi[d] += dl[d];
+  domain->set_global_box();
+  domain->set_local_box();
+
+  double **x = atom->x;
+  for (int i = 0; i < atom->nlocal; i++) {
+    if (atom->mask[i] & movebit) {
+      domain->x2lamda(x[i],x[i],boxlo,h_inv);
+      domain->lamda2x(x[i],x[i]);
     }
   }
-
-  auto resize = [&](double sign) {
-    double boxlo[3], h_inv[6];
-    for (int d = 0; d < 3; d++) boxlo[d] = domain->boxlo[d];
-    for (int i = 0; i < 6; i++) h_inv[i] = domain->h_inv[i];
-
-    for (int d = 0; d < 3; d++) domain->boxhi[d] += sign * dl[d];
-    domain->set_global_box();
-    domain->set_local_box();
-
-    double **x = atom->x;
-    for (int i = 0; i < atom->nlocal; i++) {
-      if (atom->mask[i] & movebit) {
-        domain->x2lamda(x[i],x[i],boxlo,h_inv);
-        domain->lamda2x(x[i],x[i]);
-      }
-    }
-  };
-
-  domain->print_box("initial ");
-  resize(1.);
   reneighbor();
   recompute_peatom(0);
   domain->print_box("recalculated ");
@@ -1183,10 +1164,22 @@ void FixUMC::trial_box(int axis)
     store_pe();
     store_atom();
   }
-  else { // reject: undo the resize
+  else { // reject
     if (comm->me == 0) utils::logmesg(lmp,"{} box trial rejected ({}/{})\n",name,naccepts,ntrials);
 
-    resize(-1.);
+    for (int d = 0; d < 3; d++) boxlo[d] = domain->boxlo[d];
+    for (int i = 0; i < 6; i++) h_inv[i] = domain->h_inv[i];
+
+    for (int d = 0; d < 3; d++) domain->boxhi[d] -= dl[d];
+    domain->set_global_box();
+    domain->set_local_box();
+
+    for (int i = 0; i < atom->nlocal; i++) {
+      if (atom->mask[i] & movebit) {
+        domain->x2lamda(x[i],x[i],boxlo,h_inv);
+        domain->lamda2x(x[i],x[i]);
+      }
+    }
     reneighbor();
     recompute_peatom(0);
 
@@ -1254,7 +1247,6 @@ void FixUMC::trial_sgcmc()
   //reject 
   else {
     if (comm->me == 0) utils::logmesg(lmp,"e_diff = {:.3f}, SGCMC rejected ({}/{})\n",e_diff,nsgc_accepts,nsgc_trials);
-    //for (int i=0; i<(atom->nlocal+atom->nghost); i++) {
     for (int i=0; i<atom->nlocal; i++) {
       if (atom->tag[i] == idswap)  {
         atom->type[i] = oldtype;
@@ -1473,7 +1465,6 @@ void FixUMC::bias_forward() {
   
   trial_forward = 0.;
   idswap = -1;
-  zswap = 0.0;
 
   // find particle with probability p
   double pmove = pglobal_sum * random_equal->uniform();
@@ -1484,7 +1475,6 @@ void FixUMC::bias_forward() {
       if (pbefore_sum > pmove) {
         idswap = atom->tag[i];
         trial_forward = plocal[i] / pglobal_sum;
-        zswap = atom->x[i][2];
 
         utils::logmesg(lmp,"selected Ei = {:.3f} xi = {:.1f},{:.1f},{:.1f}\n",
                        c_peatom->vector_atom[i],atom->x[i][0],atom->x[i][1],atom->x[i][2]);
@@ -1508,16 +1498,8 @@ void FixUMC::bias_forward() {
 
   if (idswap < 0)
     error->all(FLERR, "fix UMC selection bias picked no atom (trial {}, oldtype {})", trial, oldtype);
-  double zlocal = 0.0;
-  for (int i = 0; i < atom->nlocal; i++) {
-    if (atom->tag[i] == idswap) {
-      zlocal = atom->x[i][2];
-      break;
-    }
-  }
-  MPI_Allreduce(&zlocal,&zswap,1,MPI_DOUBLE,MPI_SUM,world);
   
-  if (comm->me == 0) utils::logmesg(lmp,"trial_forward = {:.8f}/{:.8f} = {:.8f}, idswap = {}, zswap = {:.6f}\n",trial_forward*pglobal_sum,pglobal_sum,trial_forward,idswap,zswap);
+  if (comm->me == 0) utils::logmesg(lmp,"trial_forward = {:.8f}/{:.8f} = {:.8f}, idswap = {}\n",trial_forward*pglobal_sum,pglobal_sum,trial_forward,idswap);
 }
 
 // experimental/debugging - for dumping fictitious particles with their energies
@@ -1683,7 +1665,7 @@ void FixUMC::end_of_step()
   if (comm->me == 0) utils::logmesg(lmp,"e_diff = {:.3f}, ke_diff = {:.3f}, total_diff = {:.3f}\n",e_diff,kereal_diff,e_diff+kereal_diff);
   
   double pmove = density_ratio * species_ratio * trial_ratio
-    * exp(-beta_md * kereal_diff - beta * e_diff);
+    * exp(-beta * (kereal_diff + e_diff));
  
   // accept move
   if (random_equal->uniform() < pmove || revtest) {
@@ -1741,7 +1723,7 @@ void FixUMC::end_of_step()
       }
     }
     // store new states on step we calculated energy
-    if (pair_style_name && trial != 0) {
+    if (trial != 0) {
       set_hybrid_lambda(0.0);
     }
     if (trial != 0) reneighbor();
@@ -1763,7 +1745,7 @@ void FixUMC::end_of_step()
   else {
     if (comm->me == 0) utils::logmesg(lmp,"Hamiltonian trajectory rejected\n");
     restore_atom();
-    if (pair_style_name && trial != 0) {
+    if (trial != 0) {
       set_hybrid_lambda(0.0);
     }
     // need to recompute neighbor lists entirely
@@ -1868,7 +1850,6 @@ double FixUMC::compute_vector(int j)
 
 double FixUMC::compute_array(int i, int j)
 {
-  if (!typecount) return 0.0;
   if (j == 0) return (double) typecount[i+1];
   if (j == 1) return mu[i+1];
   if (j == 2) return pereal_stored;
@@ -1895,21 +1876,11 @@ int FixUMC::pack_forward_comm(int n, int *list, double *buf, int /*pbc_flag*/, i
   int i, j, m;
 
   int *type = atom->type;
-  double *q = atom->q;
 
   m = 0;
-
-  if (atom->q_flag) {
-    for (i = 0; i < n; i++) {
-      j = list[i];
-      buf[m++] = type[j];
-      buf[m++] = q[j];
-    }
-  } else {
-    for (i = 0; i < n; i++) {
-      j = list[i];
-      buf[m++] = type[j];
-    }
+  for (i = 0; i < n; i++) {
+    j = list[i];
+    buf[m++] = type[j];
   }
 
   return m;
@@ -1920,17 +1891,8 @@ void FixUMC::unpack_forward_comm(int n, int first, double *buf)
   int i, m, last;
 
   int *type = atom->type;
-  double *q = atom->q;
 
   m = 0;
   last = first + n;
-
-  if (atom->q_flag) {
-    for (i = first; i < last; i++) {
-      type[i] = static_cast<int>(buf[m++]);
-      q[i] = buf[m++];
-    }
-  } else {
-    for (i = first; i < last; i++) type[i] = static_cast<int>(buf[m++]);
-  }
+  for (i = first; i < last; i++) type[i] = static_cast<int>(buf[m++]);
 }

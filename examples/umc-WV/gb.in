@@ -5,6 +5,7 @@ variable timestep   equal      0.002
 variable tmin       equal      1000
 variable Ntypes     equal      2
 variable Nfict      equal      count(all)
+variable firststep  equal      0
 variable seed       equal      42
 variable P          equal      0.0
 variable tsample    equal      100000000
@@ -20,7 +21,7 @@ variable mu2        world      -7.1109 -7.0903 -7.0721 -7.0559 -7.0412 -7.0278 -
 variable mus        string     "${mu1} ${mu2}"
 variable name       string     mu$(v_mu2:%.3f)
 variable lmp        string     gb.lmp
-variable Nplane     equal      1 # number of atoms per GB plane in the unit cell (implicitly symmetric)
+variable Nplane     equal      1
 variable pair_style string     eam/fs
 variable pair_file  string     WV.eam.fs
 variable pair_types1 string     "W V NULL NULL"
@@ -34,7 +35,7 @@ variable pgc        equal      0.05
 variable tgc        equal      200
 variable Tins       equal      5*v_T
 variable Tdel       equal      v_T
-variable tc         equal      50 # canonical MD time
+variable tc         equal      50
 variable pxy        equal      0.0025
 variable rxy        equal      0.02
 variable pz         equal      0.0025
@@ -90,13 +91,13 @@ minimize 0 1e-8 ${tmin} ${tmin}
 unfix sf1
 unfix sf2
 
-reset_timestep 0
+reset_timestep ${firststep}
 
-# displace atoms so first trajectory is not uphill
+# displace atoms for easier initial trajectory
 group Disp subtract Real Cap Base
 displace_atoms Disp random ${rdisp} ${rdisp} ${rdisp} ${seed}
 
-# create fictitious particles
+# s fictitious particles
 create_atoms $(v_Ntypes+1) random ${Nfict} ${seed} interface overlap 0.1
 group Fict type $(v_Ntypes+1)
 
@@ -105,3 +106,4 @@ fix MC Real umc ${T} ${seed} ${tc} sgc ${psgc} ${tsgc} ${Tsgc} gc Fict ${pgc} ${
 dump MCdump Real custom ${tdump} ${name}.dump id type x y z c_peatom c_keatom
 
 run ${tsample}
+

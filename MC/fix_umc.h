@@ -97,7 +97,7 @@ class FixUMC : public Fix {
 
   int revtest, reverse;
   int atom_swap_nmax;
-  double beta, beta_insert, beta_delete, beta_md, beta_sg;
+  double beta, beta_insert, beta_delete, beta_sg;
 
   double pereal_stored;
   double virial_stored;
@@ -111,7 +111,6 @@ class FixUMC : public Fix {
   class Compute *c_keatom;
   class Compute *c_kereal;
 
-  class Compute *c_patom;
   class Compute *c_preal;
 
   void options(int, char **);
@@ -130,7 +129,6 @@ class FixUMC : public Fix {
 
   double trial_forward;
   double trial_reverse;
-  double zswap;
   tagint idswap;
   int trial; // -1, 0, 1, 2 for delete, md, insert, gradual sgc
   void bias_forward();

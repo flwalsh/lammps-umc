@@ -1,0 +1,108 @@
+variable units      string     metal
+variable boundary   string     "p p p"
+variable atom_style string     atomic
+variable timestep   equal      0.002
+variable tmin       equal      1000
+variable Ntypes     equal      1
+variable Nfict      equal      count(all)
+variable firststep  equal      0
+variable seed       equal      42
+variable P          equal      0.0
+variable tsample    equal      100000
+variable a0         equal      3.2
+variable a          world      3.202308 3.212227 3.223254 3.235665
+variable Nx         equal      3
+variable Ny         equal      6
+variable Nz         equal      1
+variable roverlap   equal      1.5
+variable T          world      1000 1500 2000 2500
+variable mu         world      -11.54088912401152 -11.903172362091457 -12.313506752238608 -12.761228426158493
+variable mus        string     ${mu}
+variable name       string     gb$(v_T:%.0f)
+variable lmp        string     gb.lmp
+variable Nplane     equal      2
+variable pair_style string     peace
+variable pair_file  string     d59f1.yaml
+variable pair_types1 string     "W NULL"
+variable pair_types2 string     "W W"
+variable rcap       equal      6
+variable rdisp      equal      0.3
+variable psgc       equal      0.0
+variable tsgc       equal      0
+variable Tsgc       equal      v_T
+variable pgc        equal      0.4
+variable tgc        equal      200
+variable Tins       equal      5*v_T
+variable Tdel       equal      v_T
+variable tc         equal      200
+variable pxy        equal      0.1
+variable rxy        equal      0.025
+variable pz         equal      0.1
+variable rz         equal      0.1
+variable tdump      equal      100
+########### read_data ##########
+
+units ${units}
+boundary ${boundary}
+atom_style ${atom_style}
+timestep ${timestep}
+
+read_data ${lmp}
+
+replicate ${Nx} ${Ny} ${Nz}
+
+change_box all x scale $(v_a/v_a0) remap
+change_box all y scale $(v_a/v_a0) remap
+change_box all z scale $(v_a/v_a0) remap
+variable lambda     internal  0.
+variable onelambda  equal     1-v_lambda
+
+pair_style hybrid/scaled v_onelambda ${pair_style} v_lambda ${pair_style}
+pair_coeff * * ${pair_style} 1 ${pair_file} ${pair_types1}
+pair_coeff * * ${pair_style} 2 ${pair_file} ${pair_types2}
+
+
+############ Sample grain boundary with unconstrained Monte Carlo ############
+
+change_box all boundary p p s
+
+region interface block INF INF INF INF $(zlo + v_rcap) $(zhi - v_rcap) units box
+region base      block INF INF INF INF INF $(zlo + v_rcap) units box
+region cap       block INF INF INF INF $(zhi - v_rcap) INF units box
+
+group Cap  region cap
+group Base region base
+group Real union all
+
+# to make n=[0,1] accessible initialize half as n=0.25, other half as n=0.75
+if "$(!is_defined(variable,Nplane))" then "variable Nplane equal 0"
+region Left  block INF $(xlo+lx/2) INF INF $(zlo+lz/2-3) $(zlo+lz/2+3) units box
+region Right block $(xlo+lx/2) INF INF INF $(zlo+lz/2-3) $(zlo+lz/2+3) units box
+delete_atoms random count $(round(0.25*v_Nplane*v_Nx*v_Ny/2)) no all Left  ${seed}
+delete_atoms random count $(round(0.75*v_Nplane*v_Nx*v_Ny/2)) no all Right ${seed}
+delete_atoms overlap ${roverlap} all all
+
+# relax after deletions
+fix sf1 Cap  setforce 0 0 0
+fix sf2 Base setforce 0 0 0
+min_style cg
+minimize 0 1e-8 ${tmin} ${tmin}
+unfix sf1
+unfix sf2
+
+reset_timestep ${firststep}
+
+# displace atoms for easier initial trajectory
+group Disp subtract Real Cap Base
+displace_atoms Disp random ${rdisp} ${rdisp} ${rdisp} ${seed}
+
+# s fictitious particles
+create_atoms $(v_Ntypes+1) random ${Nfict} ${seed} interface overlap 0.1
+group Fict type $(v_Ntypes+1)
+
+fix MC Real umc ${T} ${seed} ${tc} sgc ${psgc} ${tsgc} ${Tsgc} gc Fict ${pgc} ${tgc} ${Tins} ${Tdel} mu ${mus} pair_style ${pair_style} cap Base Cap ${pxy} ${rxy} ${pz} ${rz} ${P} dump MCdump print 1 ${name}.dat "$(step) ${T} ${mus} $(v_MC_N1) $(v_MC_V:%.3f) $(v_MC_P:%.3f) $(v_MC_U:%.3f) ${MC_A}"
+
+dump MCdump Real custom ${tdump} ${name}.dump id type x y z c_peatom c_keatom
+
+run ${tsample}
+
