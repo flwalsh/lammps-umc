@@ -2,10 +2,10 @@
 #SBATCH --nodes 1
 #SBATCH --ntasks-per-node 112
 #SBATCH --time 1:00:00
-#SBATCH --account wcrack
-#SBATCH --partition pdebug
+#SBATCH --account XXXX
+#SBATCH --partition XXXXX
 
-LAMMPS="$HOME/build/lammps-30Mar2026/dane/lmp"
+LAMMPS="$HOME/path/to/lmp"
 
 NPART=4
 NPROC=28
